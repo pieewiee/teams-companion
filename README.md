@@ -1,49 +1,55 @@
 # Teams Companion
 
-Ein inoffizieller Linux-Client für Microsoft Teams auf Fedora mit KDE Plasma 6 und Wayland. Electron lädt die Teams-Webanwendung. Die App ergänzt eigene Fenster, eine Taskleistenintegration und eine Freigabeleiste für KDE.
+An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayland. It runs the Teams web app in Electron and integrates calls, notifications, and screen sharing with the KDE desktop.
 
-## Funktionen
+## Features
 
-- Chats und Anrufe öffnen sich in separaten Fenstern. Nach dem Auflegen schließt sich das Anruffenster.
-- Die Freigabe bietet Bildschirm- und Fensterauswahl, rote Rahmen und eine verschiebbare Leiste. Der Computerton lässt sich auch nach dem Start der Freigabe ein- und ausschalten.
-- Benachrichtigungskarten bieten Direktantworten und Anrufaktionen. Zusätzliche Fenster unterdrücken doppelte Hinweistöne.
-- Beim Einfügen einer einzelnen URL kann die App den Seitentitel als Linktext verwenden. Sie prüft dazu die Zwischenablage und bei Bedarf den exakten URL-Eintrag im lokalen Standardprofil von Edge, Chrome oder Chromium. Dabei ruft sie die Seite nicht ab.
-- Die App verarbeitet `msteams:`-Links. Für die Anmeldung kann sie einen vorhandenen Microsoft Identity Broker nutzen.
+- Open chats and calls in separate windows. Call windows close when you hang up.
+- Share a screen or window with a red border and a draggable presenter toolbar. Turn computer audio on or off at any point without restarting the share.
+- Reply to messages and handle incoming calls from desktop notifications. Extra windows suppress duplicate notification sounds.
+- Paste a URL as a clickable page title. The app checks the clipboard first, then looks for an exact URL match in the default local Edge, Chrome, or Chromium history. It does not fetch the page. If no title is available, the URL stays visible.
+- Open `msteams:` links and use an existing Microsoft Identity Broker for sign-in.
 
 ## Installation
 
-Vorausgesetzt werden KDE Plasma 6, KWin, PipeWire, das KDE-Desktop-Portal, Python 3 mit PyGObject, GStreamer mit PipeWire-Unterstützung, die KDE-Konfigurationswerkzeuge und `qdbus-qt6`. Getestet mit Electron 45.6.1 auf Linux x86-64.
+The client requires KDE Plasma 6, KWin, PipeWire, the KDE desktop portal, Python 3 with PyGObject, GStreamer with PipeWire support, KDE configuration tools, and `qdbus-qt6`. It has been tested with Electron 45.6.1 on Linux x86-64.
 
-1. Das passende [Electron-Archiv](https://github.com/electron/electron/releases/tag/v45.6.1) herunterladen und vollständig nach `~/.local/share/teams-app/electron/` entpacken. Dort muss die ausführbare Datei `electron` liegen.
-2. Im Projektverzeichnis ausführen.
+**Before installing**, back up any custom settings in `~/.config/xdg-desktop-portal/kde-portals.conf`. The installer replaces this file, installs KWin rules, registers Teams links, enables autostart, and removes the legacy Teams Toast integration.
+
+1. Download the [Electron release archive](https://github.com/electron/electron/releases/tag/v45.6.1) for Linux x86-64. Extract the entire archive into `~/.local/share/teams-app/electron/`. The executable should be at `~/.local/share/teams-app/electron/electron`.
+2. Run these commands from the repository root.
 
    ```bash
    ./install.sh
    ~/.local/bin/teams-app
    ```
 
-3. Nach der ersten Installation einmal ab- und wieder anmelden, damit die Portal-Auswahl und die KWin-Regeln geladen werden.
+3. After the first installation, sign out of KDE and back in to load the portal configuration and KWin rules.
 
-Das Skript verlinkt den Starter in `~/.local/bin`. Das Projektverzeichnis muss daher bestehen bleiben. Es registriert die App für den Autostart und für Teams-Links, installiert KWin-Regeln und ersetzt die benutzerspezifische Datei `~/.config/xdg-desktop-portal/kde-portals.conf`. Eigene Anpassungen an dieser Datei vorher sichern. Die ältere Teams-Toast-Integration wird entfernt.
+Keep the repository in place. The launcher in `~/.local/bin` is a symbolic link to the project.
 
-## Bedienung
+## Keyboard shortcuts
 
-| Aktion | Tastenkürzel |
+| Action | Shortcut |
 | --- | --- |
-| Teams anzeigen oder ausblenden | Meta + Umschalt + T |
-| Mikrofon im Anruffenster umschalten | Meta + Umschalt + M |
-| Unformatierten Text einfügen | Strg + Umschalt + V |
-| App vollständig beenden | Strg + Q |
+| Show or hide Teams | Meta + Shift + T |
+| Toggle the microphone in the call window | Meta + Shift + M |
+| Paste as plain text | Ctrl + Shift + V |
+| Quit the app | Ctrl + Q |
 
-Beim Schließen des Hauptfensters läuft Teams im Hintergrund weiter.
+Closing the main window leaves Teams running in the background.
 
-### Freigabe und Datenschutz
+## Screen sharing and privacy
 
-Der Schalter „Sound“ teilt die Systemausgabe. Auch bei einer Fensterfreigabe können andere Programme und Benachrichtigungen zu hören sein. Ohne aktivierten Ton bleibt die Audiospur stumm. Bei einer Bildschirmfreigabe über KRdp spart der Client bei aktivierter Leiste oben 80 und an den übrigen Rändern je 8 logische Pixel aus. Fenster werden vollständig übertragen. Die eigene Auswahl setzt das KDE-Portal voraus. Bei fehlender Unterstützung bleibt die Systemauswahl verfügbar.
+**Sound shares the entire system output**, even when you share a single window. Other applications and notifications may be audible. With Sound off, the share carries a silent audio track.
 
-## Lokale Tests
+When you share a full screen over KRdp with the toolbar enabled, the client crops 80 logical pixels from the top and 8 from each remaining edge to keep the controls and borders out of the shared image. Window shares retain the full window.
 
-Die Tests verwenden Beispieldaten und lokale HTML-Seiten. Für die Fenstertests wird eine grafische Sitzung benötigt.
+The built-in picker uses the KDE desktop portal. If the integration is unavailable, the system picker handles source selection.
+
+## Local tests
+
+The tests use sample data and local HTML pages. The window tests require a graphical session.
 
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"
@@ -53,11 +59,11 @@ ELECTRON_RUN_AS_NODE=1 "$E" tests/presenter-placement.js
 "$E" tests/share-sound.js
 ```
 
-## Aufbau
+## Project layout
 
-- `app/` enthält den Electron-Hauptprozess, Preloads, Freigabedialog und Benachrichtigungen.
-- `extension/` enthält die Teams-Integration. Die App bindet `hook.js` und `content.js` beim Start ein.
-- `bin/teams-share-portal` ergänzt die KDE-Quellenauswahl für Bildschirmfreigaben.
-- `kwin/` steuert die Platzierung der Fenster.
+- `app/` contains the Electron main process, preload scripts, sharing controls, and notifications.
+- `extension/` contains the Teams integration. The app loads `hook.js` and `content.js` at startup.
+- `bin/teams-share-portal` integrates screen and window selection with KDE.
+- `kwin/` manages window placement.
 
-Die ältere Edge-Erweiterung samt Systemd-Diensten ist weiterhin als Quelltext enthalten. Für die Electron-App ist keine separate Browser-Erweiterung erforderlich. In der alten Native-Messaging-Vorlage steht `@HOME@` für den absoluten Pfad zum Benutzerverzeichnis.
+The repository also contains the legacy Edge extension and its systemd services. The Electron client runs without a separate browser extension. In the legacy native messaging template, `@HOME@` stands for the absolute path to the user's home directory.
