@@ -1,0 +1,14 @@
+[Unit]
+Description=Teams-Begleiter (Tray, Badge, Hintergrundbetrieb für die Teams-PWA)
+After=graphical-session.target plasma-plasmashell.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/teams-companion
+Restart=on-failure
+# Edge/Teams nicht mitbeenden, wenn der Begleiter stoppt
+KillMode=process
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

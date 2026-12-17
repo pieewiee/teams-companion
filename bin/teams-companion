@@ -1,0 +1,376 @@
+#!/usr/bin/python3
+"""Teams-Begleiter: macht aus der Teams-Edge-PWA ein Desktop-Programm.
+
+- Symbol im Systemabschnitt (StatusNotifierItem) mit Zähler für Ungelesenes
+- Badge am Taskleisten-Symbol (Unity LauncherEntry)
+- Schließen des Hauptfensters = Teams läuft versteckt weiter
+- Start beim Anmelden versteckt im Hintergrund
+- Stummschalten per Tastenkürzel (Strg+Umschalt+M an Teams senden)
+
+Das Fenster selbst steuert das KWin-Skript "teams-companion"; es ruft
+net.local.TeamsCompanion auf, der Dienst ruft dessen Kürzel über kglobalaccel auf.
+"""
+import fcntl, os, struct, subprocess, sys, time
+import dbus, dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+from PIL import Image, ImageDraw, ImageFont
+
+DESKTOP_ID = "msedge-teams.desktop"
+ICON = "com.github.IsmaelMartinez.teams_for_linux"
+EDGE = ["/usr/bin/microsoft-edge-stable", "--profile-directory=Default",
+        "--app=https://teams.microsoft.com/v2/"]
+FONT = "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf"
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+# ---------------------------------------------------------------- uinput (Stummschalten)
+class Keys:
+    UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_CREATE = 0x40045564, 0x40045565, 0x5501
+    EV_KEY, EV_SYN = 1, 0
+    CTRL, SHIFT, M = 29, 42, 50
+
+    def __init__(self):
+        self.fd = None
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_KEY)
+            for k in (self.CTRL, self.SHIFT, self.M):
+                fcntl.ioctl(fd, self.UI_SET_KEYBIT, k)
+            os.write(fd, struct.pack("80sHHHHi", b"teams-companion-keys", 3, 1, 1, 1, 0) + b"\0" * (64 * 4 * 4))
+            fcntl.ioctl(fd, self.UI_DEV_CREATE)
+            self.fd = fd
+        except OSError as e:
+            log("uinput nicht verfügbar:", e)
+
+    def _ev(self, t, c, v):
+        os.write(self.fd, struct.pack("llHHi", 0, 0, t, c, v))
+
+    def combo(self, keys):
+        if self.fd is None:
+            return
+        for k in keys:
+            self._ev(self.EV_KEY, k, 1); self._ev(self.EV_SYN, 0, 0); time.sleep(0.03)
+        for k in reversed(keys):
+            self._ev(self.EV_KEY, k, 0); self._ev(self.EV_SYN, 0, 0); time.sleep(0.03)
+
+
+# ---------------------------------------------------------------- Badge-Bild
+def badge_pixmap(count, size=22):
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((0, 0, size - 1, size - 1), fill=(228, 70, 90, 255))
+    text = "99+" if count > 99 else str(count)
+    fs = 14 if len(text) == 1 else 11 if len(text) == 2 else 8
+    try:
+        font = ImageFont.truetype(FONT, fs)
+    except OSError:
+        font = ImageFont.load_default()
+    bb = d.textbbox((0, 0), text, font=font)
+    d.text(((size - (bb[2] - bb[0])) / 2 - bb[0], (size - (bb[3] - bb[1])) / 2 - bb[1]), text,
+           font=font, fill=(255, 255, 255, 255))
+    r, g, b, a = img.split()
+    argb = Image.merge("RGBA", (a, r, g, b)).tobytes()
+    return dbus.Array([dbus.Struct((dbus.Int32(size), dbus.Int32(size), dbus.ByteArray(bytes(argb))),
+                                   signature="iiay")], signature="(iiay)")
+
+
+# ---------------------------------------------------------------- Menü (com.canonical.dbusmenu)
+MENU_IFACE = "com.canonical.dbusmenu"
+MENU = [  # id, label (None = Trenner)
+    (1, "Teams anzeigen"),
+    (2, "In den Hintergrund"),
+    (3, None),
+    (4, "Teams neu laden"),
+    (5, "Teams beenden"),
+    (6, None),
+    (7, "Teams-Begleiter beenden"),
+]
+
+
+class Menu(dbus.service.Object):
+    def __init__(self, bus, path, companion):
+        super().__init__(bus, path)
+        self.c = companion
+
+    def _props(self, item_id, label):
+        if item_id == 0:
+            return dbus.Dictionary({"children-display": "submenu"}, signature="sv")
+        if label is None:
+            return dbus.Dictionary({"type": "separator"}, signature="sv")
+        return dbus.Dictionary({"label": label, "enabled": True, "visible": True}, signature="sv")
+
+    def _item(self, item_id, label):
+        return dbus.Struct((dbus.Int32(item_id), self._props(item_id, label), dbus.Array([], signature="v")),
+                           signature="ia{sv}av")
+
+    @dbus.service.method(MENU_IFACE, in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parent, depth, names):
+        children = dbus.Array([self._item(i, l) for i, l in MENU], signature="v")
+        root = dbus.Struct((dbus.Int32(0), self._props(0, ""), children), signature="ia{sv}av")
+        return dbus.UInt32(1), root
+
+    @dbus.service.method(MENU_IFACE, in_signature="aias", out_signature="a(ia{sv})")
+    def GetGroupProperties(self, ids, names):
+        lab = dict(MENU)
+        return dbus.Array([dbus.Struct((dbus.Int32(i), self._props(i, lab.get(i, ""))), signature="ia{sv}")
+                           for i in ids if i == 0 or i in lab], signature="(ia{sv})")
+
+    @dbus.service.method(MENU_IFACE, in_signature="is", out_signature="v")
+    def GetProperty(self, item_id, name):
+        return self._props(item_id, dict(MENU).get(item_id, "")).get(name, "")
+
+    @dbus.service.method(MENU_IFACE, in_signature="isvu", out_signature="")
+    def Event(self, item_id, event, data, ts):
+        if event == "clicked":
+            GLib.idle_add(self.c.menu_action, int(item_id))
+
+    @dbus.service.method(MENU_IFACE, in_signature="a(isvu)", out_signature="ai")
+    def EventGroup(self, events):
+        for item_id, event, data, ts in events:
+            self.Event(item_id, event, data, ts)
+        return dbus.Array([], signature="i")
+
+    @dbus.service.method(MENU_IFACE, in_signature="i", out_signature="b")
+    def AboutToShow(self, item_id):
+        return False
+
+    @dbus.service.method(MENU_IFACE, in_signature="ai", out_signature="aiai")
+    def AboutToShowGroup(self, ids):
+        return dbus.Array([], signature="i"), dbus.Array([], signature="i")
+
+    @dbus.service.signal(MENU_IFACE, signature="ui")
+    def LayoutUpdated(self, revision, parent):
+        pass
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, iface, prop):
+        return self.GetAll(iface)[prop]
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return dbus.Dictionary({"Version": dbus.UInt32(3), "TextDirection": "ltr", "Status": "normal",
+                                "IconThemePath": dbus.Array([], signature="s")}, signature="sv")
+
+
+# ---------------------------------------------------------------- Tray (StatusNotifierItem)
+SNI_IFACE = "org.kde.StatusNotifierItem"
+
+
+class Tray(dbus.service.Object):
+    def __init__(self, bus, companion):
+        super().__init__(bus, "/StatusNotifierItem")
+        self.c = companion
+        self.count = 0
+        self.running = False
+
+    def props(self):
+        if not self.running:
+            tip = "Teams ist nicht gestartet"
+        elif self.count:
+            tip = f"{self.count} ungelesen"
+        else:
+            tip = "Keine ungelesenen Nachrichten"
+        overlay = badge_pixmap(self.count) if self.count else dbus.Array([], signature="(iiay)")
+        return dbus.Dictionary({
+            "Category": "Communications",
+            "Id": "teams-companion",
+            "Title": "Microsoft Teams",
+            "Status": "NeedsAttention" if self.count else "Active",
+            "IconName": ICON,
+            "IconPixmap": dbus.Array([], signature="(iiay)"),
+            "OverlayIconName": "",
+            "OverlayIconPixmap": overlay,
+            "AttentionIconName": ICON,
+            "AttentionIconPixmap": dbus.Array([], signature="(iiay)"),
+            "AttentionMovieName": "",
+            "ToolTip": dbus.Struct((ICON, dbus.Array([], signature="(iiay)"), "Microsoft Teams", tip),
+                                   signature="sa(iiay)ss"),
+            "ItemIsMenu": False,
+            "Menu": dbus.ObjectPath("/MenuBar"),
+            "IconThemePath": "",
+        }, signature="sv")
+
+    def update(self, count, running):
+        changed = (count, running) != (self.count, self.running)
+        self.count, self.running = count, running
+        if changed:
+            self.NewIcon(); self.NewOverlayIcon(); self.NewAttentionIcon(); self.NewToolTip()
+            self.NewStatus(self.props()["Status"])
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, iface, prop):
+        return self.props()[prop]
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return self.props()
+
+    @dbus.service.method(SNI_IFACE, in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        GLib.idle_add(self.c.toggle)
+
+    @dbus.service.method(SNI_IFACE, in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        GLib.idle_add(self.c.toggle)
+
+    @dbus.service.method(SNI_IFACE, in_signature="ii", out_signature="")
+    def ContextMenu(self, x, y):
+        pass
+
+    @dbus.service.method(SNI_IFACE, in_signature="is", out_signature="")
+    def Scroll(self, delta, orientation):
+        pass
+
+    @dbus.service.signal(SNI_IFACE, signature="")
+    def NewIcon(self): pass
+
+    @dbus.service.signal(SNI_IFACE, signature="")
+    def NewOverlayIcon(self): pass
+
+    @dbus.service.signal(SNI_IFACE, signature="")
+    def NewAttentionIcon(self): pass
+
+    @dbus.service.signal(SNI_IFACE, signature="")
+    def NewToolTip(self): pass
+
+    @dbus.service.signal(SNI_IFACE, signature="s")
+    def NewStatus(self, status): pass
+
+
+# ---------------------------------------------------------------- Taskleisten-Badge
+class LauncherEntry(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/net/local/TeamsCompanion/launcherentry")
+
+    @dbus.service.signal("com.canonical.Unity.LauncherEntry", signature="sa{sv}")
+    def Update(self, app_uri, properties):
+        pass
+
+    def set(self, count):
+        self.Update("application://" + DESKTOP_ID,
+                    dbus.Dictionary({"count": dbus.Int64(count), "count-visible": count > 0}, signature="sv"))
+
+
+# ---------------------------------------------------------------- Hauptdienst
+class Companion(dbus.service.Object):
+    def __init__(self, bus):
+        self.bus = bus
+        self.name = dbus.service.BusName("net.local.TeamsCompanion", bus, do_not_queue=True)
+        super().__init__(self.name, "/")
+        self.sni_name = dbus.service.BusName(f"org.kde.StatusNotifierItem-{os.getpid()}-1", bus)
+        self.tray = Tray(self.sni_name, self)
+        self.menu = Menu(self.sni_name, "/MenuBar", self)
+        self.badge = LauncherEntry(bus)
+        self.keys = Keys()
+        self.count, self.running = 0, False
+        self.quitting_teams = False   # Teams bewusst beendet -> nicht neu starten
+        self.last_launch = 0.0
+        bus.add_signal_receiver(self._owner_changed, "NameOwnerChanged", "org.freedesktop.DBus",
+                                arg0="org.kde.StatusNotifierWatcher")
+        self.register_tray()
+
+    # --- Tray beim Watcher (plasmashell) anmelden, auch nach dessen Neustart
+    def register_tray(self):
+        try:
+            w = self.bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+            w.RegisterStatusNotifierItem(self.sni_name.get_name(), dbus_interface="org.kde.StatusNotifierWatcher")
+            log("Tray angemeldet")
+        except dbus.DBusException as e:
+            log("Tray-Anmeldung später:", e.get_dbus_name())
+
+    def _owner_changed(self, name, old, new):
+        if new:
+            GLib.timeout_add(1500, lambda: (self.register_tray(), False)[1])
+
+    # --- KWin-Kürzel aufrufen
+    def kwin(self, shortcut):
+        try:
+            comp = self.bus.get_object("org.kde.kglobalaccel", "/component/kwin")
+            comp.invokeShortcut(shortcut, dbus_interface="org.kde.kglobalaccel.Component")
+        except dbus.DBusException as e:
+            log("kglobalaccel:", shortcut, e.get_dbus_name())
+
+    # --- Teams starten
+    def launch(self, hidden=False):
+        if time.time() - self.last_launch < 5:
+            return
+        self.last_launch = time.time()
+        if hidden:
+            self.kwin("TeamsHideNext")
+        log("starte Teams", "(versteckt)" if hidden else "")
+        subprocess.Popen(EDGE, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def toggle(self):
+        if self.running:
+            self.kwin("TeamsToggle")
+        else:
+            self.quitting_teams = False
+            self.launch()
+
+    def menu_action(self, item_id):
+        if item_id == 1:
+            self.toggle() if not self.running else self.kwin("TeamsShow")
+        elif item_id == 2:
+            self.kwin("TeamsHide")
+        elif item_id == 4:
+            self.quitting_teams = False
+            self.kwin("TeamsClose")          # MainClosed startet es neu
+        elif item_id == 5:
+            self.quitting_teams = True
+            self.kwin("TeamsClose")
+        elif item_id == 7:
+            loop.quit()
+
+    # --- Aufrufe aus dem KWin-Skript (Argumente kommen als Strings)
+    @dbus.service.method("net.local.TeamsCompanion", in_signature="ss", out_signature="")
+    def Update(self, count, running):
+        self.count, self.running = int(count), running == "1"
+        self.tray.update(self.count, self.running)
+        self.badge.set(self.count)
+
+    @dbus.service.method("net.local.TeamsCompanion", in_signature="", out_signature="")
+    def MainClosed(self):
+        if self.quitting_teams:
+            log("Teams beendet")
+            return
+        log("Hauptfenster geschlossen -> läuft versteckt weiter")
+        GLib.timeout_add(1500, lambda: (self.launch(hidden=True), False)[1])
+
+    @dbus.service.method("net.local.TeamsCompanion", in_signature="", out_signature="")
+    def Launch(self):
+        self.quitting_teams = False
+        self.launch()
+
+    @dbus.service.method("net.local.TeamsCompanion", in_signature="", out_signature="")
+    def SendMute(self):
+        def go():
+            self.keys.combo([Keys.CTRL, Keys.SHIFT, Keys.M])
+            GLib.timeout_add(150, lambda: (self.kwin("TeamsRestorePrev"), False)[1])
+            return False
+        GLib.timeout_add(250, go)
+
+    def startup(self):
+        self.kwin("TeamsSync")       # KWin meldet den aktuellen Zustand
+        def check():
+            if not self.running:
+                self.launch(hidden=True)
+            return False
+        GLib.timeout_add(2500, check)
+        return False
+
+
+if __name__ == "__main__":
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    try:
+        c = Companion(bus)
+    except dbus.exceptions.NameExistsException:
+        log("läuft schon"); sys.exit(0)
+    loop = GLib.MainLoop()
+    GLib.idle_add(c.startup)
+    loop.run()

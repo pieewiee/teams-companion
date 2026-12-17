@@ -1,0 +1,43 @@
+// Mit Node oder ELECTRON_RUN_AS_NODE=1 ausführen. Simuliert KWin-Signale ohne echten Desktop.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+function signal() {
+  const handlers = new Set();
+  return { connect: f => handlers.add(f), disconnect: f => handlers.delete(f),
+    emit: (...args) => handlers.forEach(f => f(...args)), count: () => handlers.size };
+}
+const script = fs.readFileSync(path.join(__dirname, "../kwin/contents/code/main.js"), "utf8");
+for (const remote of [true, false]) {
+  const screen = { name: remote ? "Virtual-Remote Monitor" : "DP-1", geometry: { x: 0, y: 0, width: 1400, height: 900 } };
+  const workspace = { activeScreen: screen, screens: [screen], windowAdded: signal(), windowRemoved: signal(),
+    windowActivated: signal(), cursorPosChanged: signal(), cursorPos: { x: 330, y: 25 } };
+  vm.runInNewContext(script, { workspace });
+  const title = "Teams-Freigabeleiste " + encodeURIComponent(screen.name) + " - 0x0" + (remote ? " rdp" : "");
+  const w = { resourceClass: "teams-app", caption: title, captionChanged: signal(), frameGeometryChanged: signal(),
+    frameGeometry: { x: 0, y: 0, width: 800, height: 68 } };
+  workspace.windowAdded.emit(w);
+  assert.equal(w.frameGeometry.x, 300);
+  assert.equal(w.excludeFromCapture, !remote);
+  w.caption = title + " moving";
+  w.captionChanged.emit();
+  workspace.cursorPos = { x: 530, y: 425 };
+  workspace.cursorPosChanged.emit();
+  assert.equal(w.frameGeometry.x, 500);
+  assert.equal(w.frameGeometry.y, remote ? 8 : 408);
+  w.caption = title;
+  w.captionChanged.emit();
+  assert.equal(workspace.cursorPosChanged.count(), 0);
+  w.frameGeometry.width = 320;
+  w.frameGeometryChanged.emit();
+  assert.equal(w.frameGeometry.x, 740);
+  w.caption = title + " moving";
+  w.captionChanged.emit();
+  workspace.cursorPos = { x: -1800, y: -900 };
+  workspace.cursorPosChanged.emit();
+  assert.equal(w.frameGeometry.x, 0);
+  workspace.windowRemoved.emit(w);
+  assert.equal(workspace.cursorPosChanged.count(), 0);
+}
+console.log("OK · Verschieben, Bildschirmrand, Größenwechsel und RDP-Schutzbereich");

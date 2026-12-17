@@ -1,0 +1,296 @@
+#!/usr/bin/python3
+"""Teams-Benachrichtigungen im Teams-Design. D-Bus-Dienst net.local.TeamsToast.
+Die Karten platziert das KWin-Skript unten rechts; Fokus nehmen sie per Fensterregel nicht."""
+import base64, io, re, subprocess, sys, time
+from gi.repository import GLib
+GLib.set_prgname("net.local.TeamsToast")          # wird zur Wayland-App-ID (KWin-Regel)
+import gi
+gi.require_version("Gtk", "4.0"); gi.require_version("Gdk", "4.0")
+from gi.repository import Gtk, Gdk, Pango
+import dbus, dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from PIL import Image, ImageDraw, ImageFont
+
+NAME = "net.local.TeamsToast"
+FONT = "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf"
+TEAMS_ICON = "com.github.IsmaelMartinez.teams_for_linux"
+CALL_RE = re.compile(r"ruft (dich )?an|is calling|calling you|eingehende[rn]? (anruf|video)|incoming (call|video)", re.I)
+MEET_TITLE_RE = re.compile(r"besprechung|meeting|termin", re.I)
+MEET_BODY_RE = re.compile(r"(hat|has) (die|eine|the|a) (besprechung|meeting) (gestartet|started)|"
+                          r"(besprechung|meeting) (hat begonnen|has started|started|gestartet|beginnt|starts)|"
+                          r"(ist der besprechung beigetreten|joined the meeting)|"
+                          r"started (the |a )?meeting|meeting (is )?(starting|in progress)|"
+                          r"click to join|zum beitreten|(besprechung|meeting) beitreten", re.I)
+TIMEOUT = {"chat": 7000, "meeting": 60000, "call": 45000}
+
+CSS = b"""
+window.tc-toast { background: transparent; background-image: none; box-shadow: none; }
+window.tc-toast .card { background-color: #292929; background-image: none; border-radius: 8px; border: 1px solid #3d3d3d; margin: 10px;
+        box-shadow: 0 6px 18px rgba(0,0,0,0.45); padding: 12px 14px 14px 14px;
+        font-family: "Segoe UI", "Noto Sans", sans-serif; }
+.hdr { margin-bottom: 10px; }
+.app { font-size: 12px; color: #adadad; }
+button.x { min-width: 22px; min-height: 22px; padding: 0; background: none; background-image: none;
+           border: none; box-shadow: none; color: #adadad; border-radius: 4px; }
+button.x:hover { background: #3d3d3d; color: #ffffff; }
+.content { border-radius: 4px; }
+.title { font-size: 14px; font-weight: 600; color: #ffffff; }
+.body { font-size: 14px; color: #d6d6d6; }
+.actions { margin-top: 12px; }
+.actions button { border-radius: 4px; border: none; box-shadow: none; background-image: none;
+                  padding: 5px 16px; font-weight: 600; font-size: 14px; color: #ffffff; min-height: 30px; }
+button.primary { background: #5b5fc7; } button.primary:hover { background: #4f52b2; }
+button.accept { background: #237b4b; } button.accept:hover { background: #1d6a40; }
+button.decline { background: #c4314b; } button.decline:hover { background: #a72a40; }
+button.secondary { background: #3d3d3d; } button.secondary:hover { background: #4a4a4a; }
+.reply { margin-top: 12px; }
+entry.reply-entry { background: #1f1f1f; background-image: none; color: #ffffff; border: 1px solid #3d3d3d;
+                    border-radius: 4px; min-height: 32px; padding: 0 10px; box-shadow: none; font-size: 14px; }
+entry.reply-entry:focus-within { border-color: #7f85f5; }
+button.send { min-width: 32px; min-height: 32px; padding: 0; border-radius: 4px; border: none; box-shadow: none;
+              background: #5b5fc7; background-image: none; color: #ffffff; }
+button.send:hover { background: #4f52b2; }
+.status { font-size: 12px; color: #adadad; margin-top: 6px; }
+"""
+
+
+def avatar_texture(icon_b64, title, size=80):
+    img = None
+    if icon_b64:
+        try:
+            img = Image.open(io.BytesIO(base64.b64decode(icon_b64))).convert("RGBA")
+            w, h = img.size; s = min(w, h)
+            img = img.crop(((w - s) // 2, (h - s) // 2, (w + s) // 2, (h + s) // 2)).resize((size, size), Image.LANCZOS)
+        except Exception:
+            img = None
+    if img is None:                                   # Initialen im Teams-Lila
+        img = Image.new("RGBA", (size, size), (91, 95, 199, 255))
+        words = [w for w in re.split(r"[\s,()]+", title) if w[:1].isalpha()]
+        ini = "".join(w[0] for w in words[:2]).upper() or "T"
+        d = ImageDraw.Draw(img); f = ImageFont.truetype(FONT, size * 0.38)
+        d.text((size / 2, size / 2), ini, font=f, fill="white", anchor="mm")
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask.resize((size, size), Image.LANCZOS))
+    return Gdk.MemoryTexture.new(size, size, Gdk.MemoryFormat.R8G8B8A8,
+                                 GLib.Bytes.new(out.tobytes()), size * 4)
+
+
+def kind_of(title, body, hint):
+    if CALL_RE.search(title) or CALL_RE.search(body): return "call"
+    if MEET_TITLE_RE.search(title) or MEET_BODY_RE.search(body): return "meeting"
+    return "chat"
+
+
+class Toast(Gtk.Window):
+    def __init__(self, svc, nid, title, body, icon, kind):
+        super().__init__(title="Teams-Benachrichtigung", decorated=False, resizable=False)
+        self.svc, self.nid, self.kind, self.done, self.timer = svc, nid, kind, False, 0
+        self.entry, self.reply_text = None, None
+        self.add_css_class("tc-toast")
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); card.add_css_class("card")
+        card.set_size_request(340, -1)
+
+        hdr = Gtk.Box(spacing=8); hdr.add_css_class("hdr")
+        logo = Gtk.Image.new_from_icon_name(TEAMS_ICON); logo.set_pixel_size(16)
+        app = Gtk.Label(label="Microsoft Teams", xalign=0, hexpand=True); app.add_css_class("app")
+        x = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Schließen"); x.add_css_class("x")
+        x.connect("clicked", lambda *_: self.finish("dismiss"))
+        for w in (logo, app, x): hdr.append(w)
+        card.append(hdr)
+
+        row = Gtk.Box(spacing=12); row.add_css_class("content")
+        if kind == "meeting" and not icon:
+            pic = Gtk.Image.new_from_icon_name("x-office-calendar")
+        else:
+            pic = Gtk.Image.new_from_paintable(avatar_texture(icon, title))
+        pic.set_pixel_size(40)
+        pic.set_valign(Gtk.Align.START)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        t = Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=34)
+        t.add_css_class("title"); col.append(t)
+        if body:
+            b = Gtk.Label(label=body, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                          lines=3, ellipsize=Pango.EllipsizeMode.END, max_width_chars=34, width_chars=34)
+            b.add_css_class("body"); col.append(b)
+        row.append(pic); row.append(col)
+        click = Gtk.GestureClick(); click.connect("released", lambda *_: self.finish("click"))
+        row.add_controller(click)
+        row.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        card.append(row)
+
+        buttons = {"meeting": [("Beitreten", "primary", "join"), ("Schließen", "secondary", "dismiss")],
+                   "call": [("Annehmen", "accept", "accept"), ("Ablehnen", "decline", "decline")]}.get(kind)
+        if kind == "chat":                           # Direkt antworten wie im Desktop-Client
+            rep = Gtk.Box(spacing=6); rep.add_css_class("reply")
+            self.entry = Gtk.Entry(placeholder_text="Antworten", hexpand=True); self.entry.add_css_class("reply-entry")
+            send = Gtk.Button(icon_name="document-send-symbolic", tooltip_text="Senden"); send.add_css_class("send")
+            self.entry.connect("activate", self.send_reply); send.connect("clicked", self.send_reply)
+            foc = Gtk.EventControllerFocus(); foc.connect("enter", lambda *_: self.stop_timer())
+            foc.connect("leave", lambda *_: self.maybe_restart()); self.entry.add_controller(foc)
+            rep.append(self.entry); rep.append(send); card.append(rep)
+            self.status = Gtk.Label(xalign=0, visible=False); self.status.add_css_class("status"); card.append(self.status)
+        if buttons:
+            acts = Gtk.Box(spacing=8, homogeneous=True); acts.add_css_class("actions")
+            for label, cls, action in buttons:
+                btn = Gtk.Button(label=label); btn.add_css_class(cls)
+                btn.connect("clicked", lambda _b, a=action: self.finish(a))
+                acts.append(btn)
+            card.append(acts)
+        self.set_child(card)
+
+        hover = Gtk.EventControllerMotion()
+        hover.connect("enter", lambda *_: self.stop_timer())
+        hover.connect("leave", lambda *_: self.maybe_restart())
+        self.add_controller(hover)
+        self.set_opacity(0.0)
+        self.present()
+        self.fade(0.0, 1.0, None)
+        self.start_timer(TIMEOUT[kind])
+
+    def fade(self, a, b, then):
+        t0 = time.monotonic()
+        def step():
+            p = min(1.0, (time.monotonic() - t0) / 0.15)
+            self.set_opacity(a + (b - a) * p)
+            if p >= 1.0:
+                if then: then()
+                return False
+            return True
+        GLib.timeout_add(16, step)
+
+    def stop_timer(self):
+        if self.timer: GLib.source_remove(self.timer); self.timer = 0
+
+    def start_timer(self, ms):
+        self.stop_timer()
+        self.timer = GLib.timeout_add(ms, lambda: (self.finish("timeout"), False)[1])
+
+    def maybe_restart(self):
+        if self.reply_text is not None: return
+        if self.entry and (self.entry.get_text() or self.entry.has_focus()): return
+        self.start_timer(3000)
+
+    def send_reply(self, *_):
+        text = self.entry.get_text().strip()
+        if not text or self.reply_text is not None: return
+        self.reply_text = text; self.stop_timer()
+        self.entry.set_sensitive(False)
+        self.status.set_label("Wird gesendet …"); self.status.set_visible(True)
+        self.svc.Action(self.nid, "reply", text)
+        self.timer = GLib.timeout_add(20000, lambda: (self.reply_done(False), False)[1])
+
+    def reply_done(self, ok):
+        if self.done or self.reply_text is None: return
+        self.stop_timer()
+        if ok:
+            self.status.set_label("Gesendet ✓")
+            GLib.timeout_add(1200, lambda: (self.finish("replied", notify=False), False)[1])
+        else:                                         # sicher ist sicher: nichts verlieren
+            try:
+                subprocess.run(["wl-copy", "--", self.reply_text], timeout=5)
+            except Exception:
+                pass
+            self.svc.notify_plain("Antwort nicht automatisch gesendet",
+                                  "Teams ist geöffnet, deine Antwort liegt in der Zwischenablage.")
+            self.svc.raise_teams()
+            self.finish("failed", notify=False)
+
+    def finish(self, action, notify=True):
+        if self.done: return
+        self.done = True; self.stop_timer()
+        if notify: self.svc.Action(self.nid, action, "")
+        if action in ("click", "join", "accept"): self.svc.raise_teams()
+        self.svc.toasts.pop(self.nid, None)
+        self.fade(self.get_opacity(), 0.0, self.destroy)
+
+
+class Service(dbus.service.Object):
+    def __init__(self, bus):
+        self.bus, self.toasts, self.recent = bus, {}, {}
+        super().__init__(bus, "/")
+        self.name = dbus.service.BusName(NAME, bus)
+
+    def dnd(self):
+        try:
+            o = self.bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
+            return bool(o.Get("org.freedesktop.Notifications", "Inhibited", dbus_interface=dbus.PROPERTIES_IFACE))
+        except Exception:
+            return False
+
+    def raise_teams(self):
+        try:
+            self.bus.get_object("org.kde.kglobalaccel", "/component/kwin").invokeShortcut(
+                "TeamsShow", dbus_interface="org.kde.kglobalaccel.Component")
+        except Exception as e:
+            print("raise:", e, flush=True)
+
+    @dbus.service.method(NAME, in_signature="sssss", out_signature="b")
+    def Show(self, nid, title, body, icon, hint):
+        nid, title, body = str(nid), str(title), str(body)
+        now = time.monotonic()
+        self.recent = {k: v for k, v in self.recent.items() if now - v < 4}
+        key = title + "\n" + body
+        if key in self.recent:                       # gleiche Meldung aus Pop-out-Fenster
+            return False
+        self.recent[key] = now
+        kind = kind_of(title, body, str(hint))
+        print(f"Benachrichtigung ({kind}): {title[:60]} | {body[:80]!r}", flush=True)
+        if self.dnd() and kind == "chat":
+            return True
+        idle = [k for k, t in self.toasts.items() if t.reply_text is None and not (t.entry and t.entry.get_text())]
+        while len(self.toasts) >= 4 and idle:
+            self.toasts[idle.pop(0)].finish("timeout")
+        self.toasts[nid] = Toast(self, nid, title, body, str(icon), kind)
+        return True
+
+    def notify_plain(self, summary, body):
+        try:
+            o = self.bus.get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
+            o.Notify("Teams", dbus.UInt32(0), TEAMS_ICON, summary, body, dbus.Array([], "s"),
+                     dbus.Dictionary({}, "sv"), 8000, dbus_interface="org.freedesktop.Notifications")
+        except Exception as e:
+            print("notify:", e, flush=True)
+
+    @dbus.service.method(NAME, in_signature="sbs")
+    def ReplyResult(self, nid, ok, reason):
+        t = self.toasts.get(str(nid))
+        print(f"Antwort {'gesendet' if ok else 'NICHT gesendet: ' + str(reason)}", flush=True)
+        if t: t.reply_done(bool(ok))
+
+    @dbus.service.method(NAME, in_signature="s")
+    def Control(self, cmd):
+        self.Command(str(cmd))
+
+    @dbus.service.signal(NAME, signature="s")
+    def Command(self, cmd):
+        pass
+
+    @dbus.service.method(NAME, in_signature="s")
+    def Log(self, text):
+        print("DIAG " + str(text), flush=True)
+
+    @dbus.service.method(NAME, in_signature="s")
+    def Close(self, nid):
+        t = self.toasts.get(str(nid))
+        if t: t.finish("closed", notify=False)
+
+    @dbus.service.signal(NAME, signature="sss")
+    def Action(self, nid, action, text):
+        pass
+
+
+def main():
+    Gtk.init()
+    prov = Gtk.CssProvider(); prov.load_from_data(CSS, len(CSS))
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
+                                              Gtk.STYLE_PROVIDER_PRIORITY_USER + 10)
+    DBusGMainLoop(set_as_default=True)
+    Service(dbus.SessionBus())
+    print("bereit", flush=True)
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Öffnet msteams:-Links (z. B. Besprechungslinks aus Outlook) in der Teams-Edge-App.
+url="$1"
+case "$url" in
+  msteams://*) url="https://${url#msteams://}" ;;
+  msteams:/*)  url="https://teams.microsoft.com/${url#msteams:/}" ;;
+  msteams:*)   url="https://teams.microsoft.com/${url#msteams:}" ;;
+esac
+case "$url" in https://teams.microsoft.com/*|https://teams.live.com/*) ;; *) url="https://teams.microsoft.com/v2/";; esac
+exec /usr/bin/microsoft-edge-stable --profile-directory=Default --app="$url"

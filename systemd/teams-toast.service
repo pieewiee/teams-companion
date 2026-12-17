@@ -1,0 +1,9 @@
+[Unit]
+Description=Teams-Benachrichtigungen im Teams-Design
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=net.local.TeamsToast
+ExecStart=%h/.local/bin/teams-toast
+Restart=on-failure

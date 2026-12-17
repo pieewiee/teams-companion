@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Name=Microsoft Teams
+Comment=Teams als eigenständige App
+Exec=teams-app %u
+Icon=teams-app
+Categories=Network;Chat;
+MimeType=x-scheme-handler/msteams;
+StartupWMClass=teams-app
+StartupNotify=true
+Actions=new-chat;new-meeting;calendar;
+
+[Desktop Action new-chat]
+Name=Neuer Chat
+Exec=teams-app msteams://teams.microsoft.com/l/chat/newchat/conversations
+
+[Desktop Action new-meeting]
+Name=Neue Besprechung
+Exec=teams-app msteams://teams.microsoft.com/l/meeting/new
+
+[Desktop Action calendar]
+Name=Kalender
+Exec=teams-app msteams://teams.microsoft.com/l/calendar/surface

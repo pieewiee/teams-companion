@@ -1,0 +1,45 @@
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+function titleText(text, url) {
+  const title = (text || "").replace(/\s+/g, " ").trim();
+  if (!title || title === url || /^https?:\/\//i.test(title) || title.length > 512) return null;
+  return title;
+}
+
+// Nur bei einem echten Einfügen bzw. „Link kopieren“. Keine Seiten abrufen,
+// keine Browserprofile durchsuchen. Nur die URL im Standardprofil nachschlagen.
+function localTitle(url, home, config) {
+  if (!/^https?:\/\/\S+$/i.test(url) || url.length > 8192) return null;
+  let href;
+  try { href = new URL(url).href; } catch { return null; }
+  const roots = [
+    path.join(config, "microsoft-edge"),
+    path.join(config, "google-chrome"),
+    path.join(home, ".var/app/com.google.Chrome/config/google-chrome"),
+    path.join(home, ".var/app/com.microsoft.Edge/config/microsoft-edge"),
+    path.join(config, "chromium")
+  ];
+  let hit;
+  for (const root of roots) {
+    let db;
+    try {
+      const file = pathToFileURL(path.join(root, "Default", "History"));
+      // Auch bei geöffnetem Browser weder Sperren noch Hilfsdateien anlegen.
+      db = new (require("node:sqlite").DatabaseSync)(file.href + "?mode=ro&immutable=1", { readOnly: true });
+      const row = db.prepare("SELECT title, CAST(last_visit_time AS REAL) AS last_visit_time FROM urls WHERE url = ? LIMIT 1").get(href);
+      const title = titleText(row?.title, url);
+      if (title && (!hit || row.last_visit_time > hit.time)) hit = { title, time: row.last_visit_time };
+    } catch { /* Kein Profil, nicht lesbar oder gerade im Umbau. */ }
+    finally { db?.close(); }
+  }
+  return hit?.title || null;
+}
+
+function linkFormats(url, title) {
+  if (!title) return { "text/plain": url };
+  const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return { "text/plain": title, "text/html": '<a href="' + esc(url) + '">' + esc(title) + '</a>' };
+}
+
+module.exports = { titleText, localTitle, linkFormats };

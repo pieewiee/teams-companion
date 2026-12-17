@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Teams-Begleiter: Pop-out-Chats",
+  "version": "1.7",
+  "description": "Pop-out-Chats, Titel-Links beim Einfügen und Teams-Benachrichtigungen unten rechts.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAndPnszpwSrgVl2F5GpLbh62TgeB6RKfnup0Ie8oKQ/3z3L3qY2I9ggI80kpuWRjCFJmoJvqRG3F9PDAQjUddUCFxp93cMhMeXHRc7+uw9p0pzd7wNBpetZiidz0mkUh+SR0soYysVt2GqHFs1U+6sAKC+LO3HNJt76v4bYjoaTTBQbQyJjpnk3f1SI2D2EsHq0Jl7qmly2sYETp/ObCqM5PbGiUd1gAXNNrjJ9A0x9WJaDeewnAcjYNcfzLtWeEg/rj02FL86O6qM/5nfV+Yzo9MUfUMTxdTkeox1ocTKFvSE8RG3FUwjm3/fCoAwgE0M6h+9EWQ3biQbnnjy7MQ8wIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://teams.microsoft.com/*",
+    "https://teams.cloud.microsoft/*"
+  ],
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://teams.microsoft.com/*",
+        "https://teams.cloud.microsoft/*"
+      ],
+      "js": [
+        "hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://teams.microsoft.com/*",
+        "https://teams.cloud.microsoft/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ]
+}

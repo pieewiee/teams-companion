@@ -1,0 +1,6 @@
+{
+  "name": "teams-app",
+  "version": "0.1.0",
+  "main": "main.js",
+  "desktopName": "teams-app.desktop"
+}

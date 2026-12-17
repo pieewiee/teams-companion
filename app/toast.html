@@ -1,0 +1,162 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:">
+<title>Teams-Benachrichtigung</title>
+<!-- Benachrichtigungskarten der Teams-App, nachgebaut nach den Karten des Windows-Clients (notifications-app
+     im Original-Paket): Karte 360 px in Teams' Markenfarbe, Kopfzeile 44 px, Avatar 48 px, Text zweizeilig,
+     Schnellantwort; Anruf und Besprechungsstart mit Avatar 72 px und Knopfzeile; höchstens 3 Karten.
+     Ein durchsichtiges Fenster, das KWin-Skript hält es unten rechts. Die Farben kommen als Fluent-Variablen
+     aus dem laufenden Teams (main.js), die Werte hier sind der Ersatz. Texte aus Teams werden nur als Text
+     eingesetzt, nie als HTML. -->
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  body { font: 400 14px/20px var(--fontFamilyBase, "Segoe UI", system-ui, sans-serif); user-select: none; cursor: default;
+         color: var(--colorNeutralForegroundStaticInverted, #fff); }
+  #stack { width: 360px; padding: 4px 8px 0 4px; }
+  .card { position: relative; overflow: hidden; margin-bottom: 8px; border-radius: 8px;
+          background: var(--colorBrandForegroundOnLightSelected, #444791) center / cover;
+          animation: in .2s cubic-bezier(.1,.9,.2,1); transition: opacity .15s; }
+  .card.out { opacity: 0; }
+  @keyframes in { from { opacity: 0; transform: translateY(16px); } }
+  .card > * { position: relative; }
+  .shade { position: absolute; inset: 0; backdrop-filter: blur(10px);
+           background: linear-gradient(rgba(0,0,0,.35), rgba(0,0,0,.7)); }
+  .hdr { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px 0 16px;
+         font-size: 12px; line-height: 16px; }
+  .hdr img { width: 18px; height: 18px; }
+  .hdr span { flex: 1; }
+  button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer;
+           display: flex; align-items: center; justify-content: center; border-radius: 4px; }
+  .hdr button, .reply button { width: 28px; height: 28px; }
+  .hdr button:hover, .reply button:hover { background: rgba(255,255,255,.14); }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+  .main { padding: 0 16px 16px; cursor: pointer; }
+  .row { display: flex; gap: 12px; align-items: flex-start; }
+  .avatar { flex: none; width: 48px; height: 48px; border-radius: 50%; object-fit: cover; font-weight: 600; font-size: 18px;
+            background: var(--colorBrandBackground2, #e8ebfa); color: var(--colorBrandForeground2, #444791);
+            display: flex; align-items: center; justify-content: center; }
+  .text { flex: 1; min-width: 0; }
+  .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .body { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .reply { display: flex; align-items: center; margin-top: 8px; height: 32px; border-radius: 4px; padding: 0 2px 0 10px;
+           cursor: text; background: var(--colorBrandBackgroundPressed, #383966); border-bottom: 2px solid transparent; }
+  .reply:focus-within { border-bottom-color: rgba(255,255,255,.8); }
+  .reply input { flex: 1; min-width: 0; font: inherit; color: inherit; background: none; border: 0; outline: 0; }
+  .reply input::placeholder { color: rgba(255,255,255,.72); }
+  .status { font-size: 12px; line-height: 16px; margin-top: 6px; opacity: .8; }
+  /* Anruf und Besprechungsstart: alles mittig, Avatar 72 px, darunter die Knopfzeile */
+  .big .row { flex-direction: column; align-items: center; gap: 8px; text-align: center; }
+  .big .avatar { width: 72px; height: 72px; font-size: 26px; }
+  .big .text { width: 100%; }
+  .actions { display: flex; gap: 8px; margin-top: 16px; }
+  .actions button { flex: 1; height: 32px; font-weight: 600; }
+  .actions svg { width: 20px; height: 20px; }
+  .actions .brand { background: var(--colorBrandBackground, #5b5fc7); }
+  .actions .brand:hover { background: var(--colorBrandBackgroundHover, #4f52b2); }
+  .actions .decline { background: var(--colorPaletteRedBackground3, #c50f1f); }
+  .actions .decline:hover { filter: brightness(.9); }
+  .actions .white { background: #fff; color: #242424; } .actions .white:hover { background: #f0f0f0; }
+  .actions .outline { box-shadow: inset 0 0 0 1px rgba(255,255,255,.8); } .actions .outline:hover { background: rgba(255,255,255,.14); }
+</style>
+<div id="stack"></div>
+<script>
+"use strict";
+// Anzeigedauer und Höchstzahl wie im Original: normal 5 s, Besprechungsstart 20 s, Anruf 62 s, 3 Karten
+const TIMEOUT = { chat: 5000, meeting: 20000, call: 62000 }, MAX = 3;
+const ICONS = { x: "M3.5 3.5l9 9M12.5 3.5l-9 9", send: "M2.5 2.5l11.5 5.5-11.5 5.5 1.8-5.5zM4.3 8h4.2",
+  video: "M2.5 4.5h7v7h-7zM9.5 7l4-2.5v7l-4-2.5",
+  phone: "M5.2 2.6l1.3 2.6c.2.4.1.9-.2 1.2l-1 .9c.7 1.4 1.9 2.6 3.3 3.3l.9-1c.3-.3.8-.4 1.2-.2l2.6 1.3c.4.2.6.6.5 1l-.4 1.4" +
+         "c-.2.6-.8 1-1.4.9C7 13.5 2.5 9 2 4c-.1-.6.3-1.2.9-1.4l1.4-.4c.4-.1.8.1 1 .5z" };
+// [Beschriftung oder Symbol, Klasse, Aktion, Tooltip]
+const BUTTONS = { meeting: [["Teilnehmen", "white", "join"], ["Nachricht", "outline", "click"]],
+                  call: [[ICONS.video, "brand", "video", "Mit Video annehmen"], [ICONS.phone, "brand", "accept", "Mit Audio annehmen"],
+                         [ICONS.phone, "decline", "decline", "Anruf ablehnen"]] };
+const stack = document.getElementById("stack"), cards = new Map();
+const el = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls || ""; if (text != null) e.textContent = text; return e; };
+function icon(d) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"), p = document.createElementNS(s.namespaceURI, "path");
+  s.setAttribute("viewBox", "0 0 16 16"); p.setAttribute("d", d); s.appendChild(p); return s;
+}
+const size = () => tc.send({ type: "size", h: stack.childElementCount ? stack.offsetHeight : 0 });
+const busy = (c) => c.sent || (c.input && (c.input.value || document.activeElement === c.input));
+
+function finish(c, action, notify = true) {
+  if (c.done) return;
+  c.done = true; clearTimeout(c.timer); cards.delete(c.id);
+  if (notify) tc.send({ type: "action", id: c.id, action });
+  c.el.classList.add("out");
+  setTimeout(() => { c.el.remove(); size(); }, 160);
+}
+const arm = (c, ms) => { clearTimeout(c.timer); c.timer = setTimeout(() => finish(c, "timeout"), ms); };
+
+function reply(c) {
+  const text = c.input.value.trim();
+  if (!text || c.sent) return;
+  c.sent = text; clearTimeout(c.timer); c.input.disabled = true;
+  c.status.textContent = "Wird gesendet …"; c.status.hidden = false; size();
+  tc.send({ type: "action", id: c.id, action: "reply", text });
+  c.timer = setTimeout(() => replied(c, false), 20000);
+}
+function replied(c, ok) {
+  if (c.done || !c.sent) return;
+  clearTimeout(c.timer);
+  if (ok) { c.status.textContent = "Gesendet ✓"; setTimeout(() => finish(c, "replied", false), 1200); }
+  else { tc.send({ type: "reply-failed", text: c.sent }); finish(c, "failed", false); }   // main.js rettet den Text
+}
+
+function add(m) {
+  if (cards.has(m.id)) return;
+  for (const old of cards.values()) if (cards.size >= MAX && !busy(old)) finish(old, "timeout");
+  const kind = TIMEOUT[m.kind] ? m.kind : "chat", c = { id: m.id, el: el("div", "card" + (kind === "chat" ? "" : " big")) };
+  const pic = m.icon ? "data:image/png;base64," + m.icon : "";
+  if (kind === "call" && pic) { c.el.style.backgroundImage = `url("${pic}")`; c.el.append(el("div", "shade")); }
+
+  const hdr = el("div", "hdr"), logo = el("img"), x = el("button");
+  logo.src = "icon.png"; logo.alt = "";
+  x.title = "Benachrichtigung schließen"; x.append(icon(ICONS.x)); x.onclick = () => finish(c, "dismiss");
+  hdr.append(logo, el("span", "", "Microsoft Teams"), x);
+
+  const main = el("div", "main"), row = el("div", "row"), text = el("div", "text");
+  let av;
+  if (pic) { av = el("img", "avatar"); av.src = pic; av.alt = ""; }
+  else av = el("div", "avatar", (m.title.match(/(?<![\p{L}\p{N}])[\p{L}\p{N}]/gu) || []).slice(0, 2).join("").toUpperCase());
+  text.append(el("div", "title", m.title));
+  if (m.body) text.append(el("div", "body", m.body));
+  row.append(av, text); row.onclick = () => finish(c, "click");
+  main.append(row);
+  if (kind === "chat") {
+    const box = el("div", "reply"), send = el("button");
+    c.input = el("input"); c.input.placeholder = "Schnelle Antwort senden"; c.input.maxLength = 4000;
+    send.title = "Senden"; send.append(icon(ICONS.send));
+    c.input.onkeydown = (e) => { if (e.key === "Enter") reply(c); if (e.key === "Escape") finish(c, "dismiss"); };
+    c.input.onfocus = () => clearTimeout(c.timer);
+    c.input.onblur = () => { if (!busy(c)) arm(c, 3000); };
+    send.onclick = () => reply(c);
+    box.append(c.input, send);
+    c.status = el("div", "status"); c.status.hidden = true;
+    main.append(box, c.status);
+  } else {
+    const acts = el("div", "actions");
+    for (const [label, cls, action, tip] of BUTTONS[kind]) {
+      const b = el("button", cls, tip ? null : label);
+      if (tip) { b.title = tip; b.append(icon(label)); if (action === "decline") b.firstChild.style.transform = "rotate(135deg)"; }
+      b.onclick = () => finish(c, action); acts.append(b);
+    }
+    main.append(acts);
+  }
+  c.el.append(hdr, main);
+  c.el.onmouseenter = () => clearTimeout(c.timer);          // Zeiger auf der Karte hält sie fest
+  c.el.onmouseleave = () => { if (!c.done && !busy(c)) arm(c, 3000); };
+  cards.set(c.id, c); stack.append(c.el); arm(c, TIMEOUT[kind]); size();
+}
+
+tc.on((m) => {
+  if (m.type === "show") {
+    for (const [k, v] of Object.entries(m.theme || {})) if (v) document.documentElement.style.setProperty("--" + k, v);
+    add(m);
+  }
+  const c = cards.get(m.id);
+  if (m.type === "reply-result" && c) replied(c, m.ok);
+  if (m.type === "close" && c) finish(c, "closed", false);
+});
+</script>

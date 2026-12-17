@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=net.local.TeamsToast
+Exec=teams-toast
+SystemdService=teams-toast.service

@@ -1,0 +1,94 @@
+#!/usr/bin/python3
+"""Native-Messaging-Host der Teams-Erweiterung.
+- popout: neues Teams-App-Fenster starten (einmalige Nachricht)
+- notify/close: Benachrichtigung an net.local.TeamsToast; Klicks kommen als "action" zurück"""
+import json, os, struct, subprocess
+import dbus
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+EDGE = ["/usr/bin/microsoft-edge-stable", "--profile-directory=Default", "--app=https://teams.microsoft.com/v2/"]
+TOAST = "net.local.TeamsToast"
+
+
+def read_exact(n):
+    buf = b""
+    while len(buf) < n:
+        chunk = os.read(0, n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def send(obj):
+    out = json.dumps(obj).encode()
+    os.write(1, struct.pack("=I", len(out)) + out)
+
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+loop = GLib.MainLoop()
+
+
+def toast():
+    return dbus.Interface(bus.get_object(TOAST, "/"), TOAST)
+
+
+bus.add_signal_receiver(lambda cmd: send({"type": "command", "cmd": str(cmd)}),
+                        signal_name="Command", dbus_interface=TOAST)
+bus.add_signal_receiver(lambda nid, action, text="": send({"type": "action", "id": str(nid), "action": str(action), "text": str(text)}),
+                        signal_name="Action", dbus_interface=TOAST)
+
+
+def handle(msg):
+    a = msg.get("action")
+    if a == "popout":
+        subprocess.Popen(EDGE, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        send({"ok": True})
+    elif a == "notify":
+        nid = str(msg.get("id", ""))
+        def ok(r): send({"type": "ack", "id": nid, "ok": True})
+        def err(e): send({"type": "ack", "id": nid, "ok": False})
+        try:
+            toast().Show(nid, msg.get("title", ""), msg.get("body", ""), msg.get("icon", ""),
+                         msg.get("hint", ""), reply_handler=ok, error_handler=err, timeout=10)
+        except Exception:
+            err(None)
+    elif a == "reply-result":
+        try:
+            toast().ReplyResult(str(msg.get("id", "")), bool(msg.get("ok")), str(msg.get("reason", "")),
+                                reply_handler=lambda: None, error_handler=lambda e: None)
+        except Exception:
+            pass
+    elif a == "log":
+        try:
+            toast().Log(str(msg.get("text", ""))[:8000], reply_handler=lambda: None, error_handler=lambda e: None)
+        except Exception:
+            pass
+    elif a == "close":
+        try:
+            toast().Close(str(msg.get("id", "")), reply_handler=lambda: None, error_handler=lambda e: None)
+        except Exception:
+            pass
+    else:
+        send({"ok": False})
+
+
+def on_stdin(fd, cond):
+    head = read_exact(4)
+    if head is None:
+        loop.quit(); return False
+    body = read_exact(struct.unpack("=I", head)[0])
+    if body is None:
+        loop.quit(); return False
+    try:
+        handle(json.loads(body or b"{}"))
+    except Exception as e:
+        send({"ok": False, "error": str(e)})
+    return True
+
+
+GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_stdin)
+loop.run()

@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Id": "teams-companion",
+        "Name": "Teams-Begleiter",
+        "Description": "Stapelt die Teams-Benachrichtigungskarten unten rechts",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "javascript",
+    "KPackageStructure": "KWin/Script"
+}

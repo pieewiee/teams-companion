@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Microsoft Teams (Link-Öffner)
+Exec=teams-open-link %u
+Icon=com.github.IsmaelMartinez.teams_for_linux
+MimeType=x-scheme-handler/msteams;
+NoDisplay=true

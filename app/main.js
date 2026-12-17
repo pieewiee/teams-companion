@@ -1,0 +1,705 @@
+// Microsoft Teams als eigenständige App: eigene Fenster, Tray, Pop-out-Chats, Anmeldung über den
+// Identity-Broker (Gerätenachweis), Bildschirmfreigabe. Die Teams-Skripte aus ../extension laufen per
+// preload.js in jeder Teams-Seite; die Benachrichtigungskarten zeigt toast.html.
+const { app, BrowserWindow, Tray, Menu, Notification, webContents, ipcMain, shell, session, desktopCapturer, globalShortcut, clipboard, ClipboardItem } = require("electron");
+const { execFile } = require("child_process");
+const fs = require("fs"), path = require("path");
+
+const { titleText, localTitle, linkFormats } = require("./link-title");
+const browserTitle = url => localTitle(url, app.getPath("home"), app.getPath("appData"));
+
+const ROOT = path.join(__dirname, "..");
+const HOME = "https://teams.cloud.microsoft/";
+const ICON = path.join(__dirname, "icon.png");
+const BAR = 48;               // Höhe von Teams' Kopfzeile
+const MS = /(^|\.)(microsoft\.com|microsoftonline\.com|cloud\.microsoft|office\.com|office\.net|office365\.com|microsoft365\.com|live\.com|sharepoint\.com)$/;
+const isMs = (u) => { try { const x = new URL(u); return x.protocol === "https:" && MS.test(x.hostname); } catch { return false; } };
+const isWeb = (u) => /^https?:\/\//i.test(u || "");
+// In der App bleiben nur Teams selbst und die Anmeldung; alle anderen Links öffnet der Standardbrowser.
+const INAPP = /(^|\.)(teams\.microsoft\.com|teams\.cloud\.microsoft|login\.microsoftonline\.com|login\.microsoft\.com|login\.live\.com)$/;
+const inApp = (u) => { try { const x = new URL(u); return x.protocol === "https:" && INAPP.test(x.hostname); } catch { return false; } };
+const log = (...a) => console.log(...a);
+
+app.setDesktopName("teams-app.desktop");
+// Die Lautstärke der PipeWire-Quelle gilt auch für KRdp. Die automatische
+// WebRTC-Pegelregelung darf sie bei der Freigabe nicht für alle absenken.
+app.commandLine.appendSwitch("disable-features", "WebRtcAllowInputVolumeAdjustment");
+// Tastenkürzel und Bildschirmfreigabe unter Wayland
+app.commandLine.appendSwitch("enable-features", "GlobalShortcutsPortal,WebRTCPipeWireCapturer");
+// Teams lässt unter Linux nur Edge und Chrome zu; die App ist Chromium, also ohne Electron-Kennung melden
+app.userAgentFallback = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
+
+let mainWin = null, tray = null, quitting = false;
+// Testlauf neben der echten App: unsichtbar (keine Fenster auf dem Bildschirm, kein Tray-Symbol, keine Kürzel)
+const TEST = process.argv.includes("--test");
+const info = new Map();       // webContents.id -> {call, size, shown}: Pop-out-Fenster (auch das Reservefenster)
+// Reservefenster wie im Original („spare window"): ein unsichtbares, fertig geladenes Teams. Das nächste Pop-out
+// übernimmt es und wechselt darin nur den Chat – ohne die Seite neu zu laden.
+let spare = null, spareReady = false, currentChat = "";
+const inCall = new Set();     // webContents.id der Fenster im Gespräch
+
+// ---------------------------------------------------------------- msteams:-Links
+function linkFrom(argv) {
+  const a = argv.find((x) => /^msteams:/i.test(x));
+  if (!a) return null;
+  const u = a.replace(/^msteams:\/\//i, "https://").replace(/^msteams:\/?/i, "https://teams.microsoft.com/");
+  return /^https:\/\/teams\.(microsoft|live)\.com\//.test(u) ? u : null;
+}
+
+// ---------------------------------------------------------------- Anmeldung: PRT-Cookie vom Identity-Broker
+// (himmelblau bzw. microsoft-identity-broker). Ohne Broker bleibt es bei der normalen Anmeldung.
+function broker(method, request) {
+  return new Promise((res, rej) => execFile("busctl", ["--user", "--json=short", "call",
+    "com.microsoft.identity.broker1", "/com/microsoft/identity/broker1", "com.microsoft.identity.Broker1", method,
+    "sss", "0.0", "", JSON.stringify(request)], { timeout: 10000, maxBuffer: 4 << 20 }, (err, out) => {
+    try { if (err) throw err; res(JSON.parse(JSON.parse(out).data[0])); } catch (e) { rej(e); }
+  }));
+}
+let account = null;
+async function ssoHeader(url) {
+  if (!account) {
+    const r = await broker("getAccounts", { clientId: "88200948-af09-45a1-9c03-53cdcc75c183", redirectUri: "urn:ietf:oob" });
+    account = (r.accounts || [])[0] || null;     // ponytail: erstes Konto; bei mehreren Konten wählbar machen
+    if (!account) throw new Error("kein Konto im Broker");
+    log("Broker-Konto gefunden");
+  }
+  const r = await broker("acquirePrtSsoCookie", { account, ssoUrl: url, mamEnrollment: false, authParameters: {
+    account, username: account.username, ssoUrl: url, authorizationType: 8, uxContextHandle: -1,
+    additionalQueryParametersForAuthorization: {}, authority: "https://login.microsoftonline.com/common",
+    clientId: "d7b530a4-7680-4c23-a8bf-c52c121d2e87",
+    redirectUri: "https://login.microsoftonline.com/common/oauth2/nativeclient",
+    requestedScopes: ["openid", "profile", "offline_access"] } });
+  return (r.cookieItems && r.cookieItems[0] && r.cookieItems[0].cookieContent) || r.cookieContent || null;
+}
+
+// ---------------------------------------------------------------- Karten: eigenes Fenster (toast.html)
+// Ein durchsichtiges Fenster für alle Karten. Platz unten rechts und "immer im Vordergrund" setzt das
+// KWin-Skript, unter Wayland darf ein Fenster das nicht selbst.
+const TOAST_W = 372;              // wie im Original: 360 Karte + 4 + 8 Rand
+const CALL_RE = /ruft (dich |sie )?an|is calling|calling you|eingehende[rn]? (anruf|video)|incoming (call|video)/i;
+const MEET_RE = /(hat|has) (die|eine|the|a) (besprechung|meeting) (gestartet|started)|(besprechung|meeting) (hat begonnen|has started|started|gestartet|beginnt|starts)|ist der besprechung beigetreten|joined the meeting|started (the |a )?meeting|meeting (is )?(starting|in progress)|click to join|zum beitreten|(besprechung|meeting) beitreten/i;
+const kindOf = (title, body) => CALL_RE.test(title + "\n" + body) ? "call"
+  : /besprechung|meeting|termin/i.test(title) || MEET_RE.test(body) ? "meeting" : "chat";
+// Farben und Schrift aus dem laufenden Teams: die Karte folgt Teams' Design (hell, dunkel, Kontrast)
+const TOKENS = ["fontFamilyBase", "colorNeutralForegroundStaticInverted", "colorBrandForegroundOnLightSelected",
+  "colorBrandBackground", "colorBrandBackgroundHover", "colorBrandBackgroundPressed", "colorBrandBackground2",
+  "colorBrandForeground2", "colorPaletteRedBackground3", "colorNeutralBackground1", "colorNeutralBackground1Hover",
+  "colorNeutralBackground3", "colorNeutralForeground1", "colorNeutralForeground3", "colorNeutralStroke2", "colorCompoundBrandStroke"];
+const THEME_JS = `(() => { const s = getComputedStyle(document.querySelector(".fui-FluentProvider") || document.body), o = {};
+  for (const k of ${JSON.stringify(TOKENS)}) o[k] = s.getPropertyValue("--" + k).trim(); return o; })()`;
+const themeOf = (wc) => Promise.race([wc.executeJavaScript(THEME_JS), new Promise((r) => setTimeout(r, 500))]).catch(() => null);
+const dnd = () => new Promise((res) => execFile("busctl", ["--user", "get-property", "org.freedesktop.Notifications",
+  "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Inhibited"], { timeout: 2000 },
+  (err, out) => res(!err && /true/.test(out))));       // Plasmas "Nicht stören"
+// Feste Fenster lassen sich sonst nur vergrößern: die Mindestgröße steht auf der aktuellen Größe
+const fit = (w, width, height) => { w.setMinimumSize(1, 1); w.setSize(width, height); };
+let toastWin = null, toastLoaded = null;
+const notifWc = {};
+function toastSend(m) {
+  if (!toastWin) {
+    toastWin = new BrowserWindow({ width: TOAST_W, height: 150, show: false, frame: false, transparent: true,
+      resizable: false, skipTaskbar: true, icon: ICON,
+      webPreferences: { preload: path.join(__dirname, "toast-preload.js") } });
+    toastWin.on("closed", () => { toastWin = null; });
+    toastLoaded = toastWin.loadFile(path.join(__dirname, "toast.html"));
+  }
+  const w = toastWin;
+  return toastLoaded.then(() => { if (!w.isDestroyed()) w.webContents.send("toast", m); });
+}
+ipcMain.on("toast", (e, m) => {
+  if (m && pickWin && !pickWin.isDestroyed() && e.sender === pickWin.webContents) {
+    if (m.type === "picker-ready") { pickWin.webContents.send("toast", pickData); if (!TEST) pickWin.show(); }
+    if (m.type === "pick" && pickDone) pickDone(String(m.id || ""), m.audio === true, m.controls !== false);
+    return;
+  }
+  const bar = m && shareWins.find((w) => !w.isDestroyed() && w.webContents === e.sender);
+  if (bar && m.type === "bar-size" && m.w > 0 && m.h > 0) fit(bar, Math.min(m.w, 1100), Math.min(m.h, 68));
+  if (bar && m.type === "presenter" && shareFrame) {
+    if (shareFrame.isDestroyed()) return shareEnd();
+    if (m.action === "meeting" || m.action === "chat") show(BrowserWindow.fromWebContents(webContents.fromFrame(shareFrame)));
+    if (m.action === "sound") return toggleShareAudio();
+    if (["mic", "camera", "motion", "pause", "chat"].includes(m.action))
+      shareFrame.send("tc", { type: "presenter", action: m.action });
+  }
+  if (bar && m.type === "share-stop") {
+    try { shareFrame.send("tc", { type: "share-stop" }); } catch {}
+    // Rahmen erst entfernen, wenn die Spur wirklich beendet ist.
+    if (!shareFrame || shareFrame.isDestroyed()) shareEnd();
+  }
+  if (!toastWin || e.sender !== toastWin.webContents || !m) return;
+  if (m.type === "size") {
+    if (!(m.h > 0)) return toastWin.hide();
+    fit(toastWin, TOAST_W, Math.min(Math.ceil(m.h), 900));
+    if (!TEST && !toastWin.isVisible()) toastWin.showInactive();
+  }
+  if (m.type === "action") {
+    const n = notifWc[m.id]; delete notifWc[m.id];
+    if (!n || n.wc.isDestroyed()) return;
+    if (["click", "join", "accept", "video"].includes(m.action)) show(BrowserWindow.fromWebContents(n.wc));
+    try { n.frame.send("tc", { type: "notif-action", id: m.id, action: m.action, text: String(m.text || "") }); } catch {}
+  }
+  if (m.type === "reply-failed") {          // nichts verlieren: Text in die Zwischenablage, Teams nach vorn
+    clipboard.writeText(String(m.text || ""));
+    new Notification({ title: "Antwort nicht automatisch gesendet",
+                       body: "Teams ist geöffnet, deine Antwort liegt in der Zwischenablage.", icon: ICON }).show();
+    show(mainWin);
+  }
+});
+
+// ---------------------------------------------------------------- Bildschirmfreigabe: eigene Auswahl
+// Wie im Windows-Client wählt man in einem Teams-Fenster mit Vorschaubildern (sharepicker.html). Die Liste und
+// den Start ohne Plasma-Dialog besorgt der Dienst bin/teams-share-portal; hängt er nicht im Portal
+// (Active() falsch), bleibt es beim Plasma-Dialog.
+const shareSvc = (method, arg) => new Promise((res, rej) => execFile("busctl", ["--user", "--json=short", "--timeout=8", "call",
+  "org.freedesktop.impl.portal.desktop.teamsapp", "/net/local/TeamsShare", "net.local.TeamsShare", method]
+  .concat(arg === undefined ? [] : ["s", arg]), { timeout: 10000, maxBuffer: 64 << 20 },
+  (err, out) => { try { if (err) throw err; res(out.trim() ? JSON.parse(out).data[0] : null); } catch (e) { rej(e); } }));   // ohne Rückgabe: leer
+let pickWin = null, pickData = null, pickDone = null;
+async function pickSource(wc, audioRequested, includeSound) {     // → gewählter Eintrag, null (abgebrochen) oder undefined (eigene Auswahl nicht verfügbar)
+  if (!await shareSvc("Active").catch(() => false)) return undefined;
+  const list = JSON.parse(await shareSvc("Sources"));
+  pickData = Object.assign({ type: "sources", audioRequested, includeSound, theme: await themeOf(wc) }, list);
+  if (pickWin && !pickWin.isDestroyed()) pickWin.destroy();
+  const w = pickWin = new BrowserWindow({ parent: BrowserWindow.fromWebContents(wc), modal: !TEST, width: 720, height: 580, show: false,
+    frame: false, resizable: false, icon: ICON, webPreferences: { preload: path.join(__dirname, "toast-preload.js") } });
+  return new Promise((res) => {
+    pickDone = (id, audio, controls) => {
+      pickDone = null;
+      if (!w.isDestroyed()) w.destroy();
+      const item = id && list.screens.concat(list.windows).find(x => x.id === id && !x.dup);
+      res(item ? { ...item, controls, audio: !!audioRequested && audio } : null);
+    };
+    w.on("closed", () => { if (pickDone) pickDone(""); });
+    w.loadFile(path.join(__dirname, "sharepicker.html"));
+  });
+}
+
+// ---------------------------------------------------------------- Bildschirmfreigabe: Rahmen und Freigabeleiste
+// Wie im Windows-Client: 5 px roter Rahmen um den geteilten Bildschirm und oben eine Leiste zum Beenden.
+// Der Rahmen besteht aus vier schmalen Fenstern, damit nichts Klicks abfängt; Platz, "immer im Vordergrund"
+// und "nicht mit aufnehmen" setzt das KWin-Skript anhand des Fenstertitels.
+let presenterBar = null, presenterState = null;
+let shareWins = [], shareFrame = null;
+let sharePick = null;              // was in der eigenen Auswahl gewählt wurde; null: Plasma-Dialog
+let remoteOverlay = false, showFallback = null;
+let teamsBar = null;               // Teams' eigene Freigabeleiste, wenn die Web-App sie geöffnet hat
+const SOUND_JS = fs.readFileSync(path.join(__dirname, "sound.js"), "utf8");
+const BAR_FIT_JS = fs.readFileSync(path.join(__dirname, "presenter.js"), "utf8");
+// Unter Wayland setzt KWin die Position. Nur feste Signale des zugehörigen Fensters übernehmen.
+function attachGrip(w, title) {
+  w.on("page-title-updated", (e, value) => {
+    e.preventDefault();
+    if (value === "tc-grip-down" || value === "tc-grip-up")
+      w.setTitle(title() + (value === "tc-grip-down" ? " moving" : ""));
+  });
+}
+// Ziel für das KWin-Skript: Ausgang, "win:<Fensterkennung>" (eigene Auswahl) oder "-" (unbekannt)
+const shareKey = () => encodeURIComponent(sharePick ? sharePick.name || "win:" + sharePick.id : "-");
+const sameFrame = (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId;
+// Ein echter Klick in der Leiste autorisiert genau eine Audioanforderung
+// aus dem bereits freigebenden Frame. Keine Freigabe über Seitentitel oder postMessage.
+let audioRequest = null;
+ipcMain.on("tc-sound-click", e => {
+  const panel = teamsBar && !teamsBar.isDestroyed() && teamsBar.readyForShare && e.sender === teamsBar.webContents;
+  if (panel || sameFrame(shareFrame, e.senderFrame)) toggleShareAudio();
+});
+async function toggleShareAudio() {
+  const frame = shareFrame, sound = presenterState?.sound;
+  if (!frame || frame.isDestroyed() || !sound?.enabled || audioRequest) return;
+  const request = audioRequest = { frame, allow: !sound.on, expires: Date.now() + 2000 };
+  try {
+    await frame.executeJavaScript("window.__tcSound?.toggle?.()", true);
+  } catch { log("Computerton konnte nicht umgeschaltet werden"); }
+  finally { if (audioRequest === request) audioRequest = null; }
+}
+// Was geteilt wird, wählt der Plasma-Dialog. KWin nennt seinen Aufnahme-Stream "kwin-screencast-<Ausgang>"
+// (bei Fenstern nach dem Programm). Gesucht ist der Stream, der seit der Anfrage neu ist und den Chromium
+// abnimmt; Plasmas eigene Fenstervorschauen heißen genauso und zählen nicht.
+const pwDump = () => new Promise((res) => execFile("pw-dump", { timeout: 4000, maxBuffer: 64 << 20 },
+  (err, out) => { try { res(JSON.parse(out)); } catch { res([]); } }));
+const pwProps = (o) => (o && o.info && o.info.props) || {};
+const castNodes = (objs) => objs.filter((o) => /Node$/.test(o.type) && /^kwin-screencast-/.test(pwProps(o)["media.name"] || ""));
+let preNodes = new Set();          // Aufnahme-Streams, die es schon vor der Anfrage gab
+function sharedTarget(objs, pre) { // → { name, seen } ; name null: (noch) kein passender Stream
+  const byId = new Map(objs.filter((o) => /Node$/.test(o.type)).map((o) => [o.id, pwProps(o)]));
+  const taker = new Map();
+  for (const o of objs) if (/Link$/.test(o.type) && o.info) taker.set(o.info["output-node-id"], byId.get(o.info["input-node-id"]) || {});
+  const cand = castNodes(objs).map((o) => {
+    const t = taker.get(o.id), who = t ? t["node.name"] + "/" + t["media.name"] : "";
+    const rank = pre.has(o.id) || /plasmashell|portal/i.test(who) ? 0 : !t ? 1 : /webrtc/i.test(who) ? 3 : 2;
+    return { name: pwProps(o)["media.name"].slice(16), rank, id: o.id, who };
+  });
+  const best = cand.filter((c) => c.rank).sort((x, y) => x.rank - y.rank || x.id - y.id).pop();
+  return { name: best ? best.name : null, seen: cand.map((c) => `${c.name}<-${c.who || "niemand"}(${c.rank})`).join(", ") };
+}
+if (TEST) {                   // Selbstprüfung der Zuordnung
+  const n = (id, node, media) => ({ id, type: "PipeWire:Interface:Node", info: { props: { "node.name": node, "media.name": media } } });
+  const l = (x, y) => ({ id: 0, type: "PipeWire:Interface:Link", info: { "output-node-id": x, "input-node-id": y } });
+  const plasma = [n(1, "kwin_wayland", "kwin-screencast-org.kde.dolphin"), n(2, "plasmashell", "plasma-screencast-node-1"), l(1, 2)];
+  console.assert(sharedTarget(plasma.concat([n(3, "kwin_wayland", "kwin-screencast-DP-1"), n(4, "teams-app", "webrtc-consume-stream"), l(3, 4)]),
+    new Set()).name === "DP-1", "sharedTarget");
+  console.assert(sharedTarget(plasma, new Set()).name === null, "sharedTarget: Plasma-Vorschau zählt nicht");
+  console.assert(sharedTarget([n(3, "kwin_wayland", "kwin-screencast-DP-1"), n(5, "kwin_wayland", "kwin-screencast-eDP-1")], new Set([3])).name === "eDP-1",
+    "sharedTarget: nur neue Streams");
+}
+async function sharedOutput() {
+  let r = { name: null, seen: "" };
+  for (let i = 0; i < 10 && r.name === null; i++) {      // der Stream entsteht erst kurz nach der Zusage
+    await new Promise((res) => setTimeout(res, 400));
+    r = sharedTarget(await pwDump(), preNodes);
+  }
+  if (r.name === null) log("Freigabe: Ziel nicht erkannt. Streams:", r.seen || "keine");
+  return r.name || "";
+}
+function shareEnd() {
+  audioRequest = null;
+  for (const w of shareWins) if (!w.isDestroyed()) w.destroy();
+  shareWins = []; shareFrame = null; presenterBar = null; presenterState = null;
+  remoteOverlay = false; showFallback = null;
+  if (teamsBar && !teamsBar.isDestroyed()) { teamsBar.readyForShare = false; teamsBar.hide(); }
+}
+async function shareStart(frame, forced, size, cropped = false) {
+  shareEnd(); shareFrame = frame;
+  const current = shareWins;
+  // Einzelfenster enthalten keine fremden Oberflächen. Auf dem RDP-Bildschirm erst
+  // nach Bestätigung des zugeschnittenen Streams die lokale Leiste freigeben.
+  remoteOverlay = !!frame && !!sharePick && (sharePick.name === "Virtual-Remote Monitor" ? cropped :
+    !sharePick.name && sharePick.out === "Virtual-Remote Monitor");
+  const mode = remoteOverlay ? " rdp" : "";
+  // Ziel für das KWin-Skript: Ausgang, "win:<Fensterkennung>" (eigene Auswahl) oder Programm (Plasma-Dialog)
+  const out = encodeURIComponent(forced || (sharePick ? sharePick.name || "win:" + sharePick.id : await sharedOutput()) || "-");
+  if (shareWins !== current) return;                      // inzwischen beendet
+  log("Freigabe begonnen, Ziel:", out, mode);
+  const mk = (title, opts) => {
+    const w = new BrowserWindow(Object.assign({ show: false, frame: false, skipTaskbar: true, title, icon: ICON }, opts));
+    if (title.startsWith("Teams-Freigabeleiste ")) attachGrip(w, () => title);
+    else w.on("page-title-updated", (e) => e.preventDefault());
+    if (title.startsWith("Teams-Freigaberahmen ")) w.setIgnoreMouseEvents(true);
+    w.once("ready-to-show", () => { if (!TEST) w.showInactive(); });
+    shareWins.push(w);
+    return w;
+  };
+  for (const side of ["top", "bottom", "left", "right"])
+    mk(`Teams-Freigaberahmen ${out} ${side} ${size}${mode}`, { width: 200, height: 5, backgroundColor: "#ff0000" })
+      .loadURL("data:text/html,<body style='margin:0;background:red'>");
+  // Erst Teams selbst öffnen lassen. Bei einem verspäteten Original die Ersatzleiste schließen.
+  const fallback = async () => {
+    if (shareWins !== current || !current.length || (presenterBar && !presenterBar.isDestroyed())) return;
+    if (teamsBar?.readyForShare) return;
+    const bar = presenterBar = mk(`Teams-Freigabeleiste ${out} - ${size}${mode}`, { width: 800, height: 64, transparent: true, resizable: false,
+      webPreferences: { preload: path.join(__dirname, "toast-preload.js") } });
+    log("Freigabeleiste: lokale Steuerung");
+    await bar.loadFile(path.join(__dirname, "sharebar.html")).catch(() => {});
+    if (!bar.isDestroyed()) await bar.webContents.executeJavaScript(BAR_FIT_JS).catch(() => {});
+    if (!bar.isDestroyed()) bar.webContents.send("toast", { type: "presenter", state: presenterState, window: !!sharePick && !sharePick.name });
+  };
+  showFallback = fallback;
+  setTimeout(fallback, 1100);
+}
+
+// ---------------------------------------------------------------- Fenster
+let wantMax = false;          // Hauptfenster war zuletzt maximiert: beim ersten Anzeigen wiederherstellen
+function show(w) {
+  if (TEST || !w || w.isDestroyed()) return;
+  if (w.isMinimized()) w.restore();
+  w.show();
+  if (w === mainWin && wantMax) { wantMax = false; w.maximize(); }
+  w.focus();
+}
+function toggle() { if (mainWin.isVisible() && mainWin.isFocused()) mainWin.hide(); else show(mainWin); }
+function unread() { const m = /^\((\d+)\)/.exec(mainWin.getTitle()); return m ? +m[1] : 0; }
+
+function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams und Anmelde-Popups bleiben in der App
+  wc.setWindowOpenHandler(({ url, frameName }) => {
+    // Teams' Anrufmonitor (hook.js, Document Picture-in-Picture): kleines Fenster, das über allem schwebt.
+    // Der feste Titel sagt dem KWin-Skript, dass es im Vordergrund bleiben soll.
+    if (url === "about:blank" && frameName === "tc-pip" && isMs(wc.getURL()))
+      return { action: "allow", overrideBrowserWindowOptions: { title: "Teams-Anrufmonitor", icon: ICON, autoHideMenuBar: true, show: !TEST } };
+    // Teams' eigene Freigabeleiste: leeres Fenster, das die Web-App selbst befüllt; ihre Wünsche stehen als
+    // Parameter in der Adresse. Anzeigen, Größe und Platz übernimmt die App (im Web-Modus kann Teams das nicht).
+    if (/^about:blank\?/.test(url) && isMs(wc.getURL())) {
+      const q = new URL(url).searchParams;
+      log("Teams-Fenster angefordert:", url.slice(0, 300));
+      if (q.get("frame") === "false" && q.get("alwaysOnTop") === "true")
+        return { action: "allow", overrideBrowserWindowOptions: { title: `Teams-Freigabeleiste ${shareKey()} - 0x0`, icon: ICON,
+          webPreferences: { preload: PRELOAD }, width: 920, height: 68, show: false, frame: false, transparent: true, resizable: false, skipTaskbar: true, hasShadow: false } };
+      return { action: "deny" };
+    }
+    if (url === "about:blank" || inApp(url)) return { action: "allow" };
+    if (isWeb(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  wc.on("will-navigate", (e, url) => {
+    if (inApp(url) || /^https:\/\/login\./.test(wc.getURL())) return;   // Anmeldung darf zum Firmen-Login weiterleiten
+    e.preventDefault();
+    if (isWeb(url)) shell.openExternal(url);
+    // Teams öffnet manche Links erst als leeres Fenster und lädt dann die Adresse: das leere Fenster wieder schließen
+    if (child && /^(about:blank)?$/.test(wc.getURL())) BrowserWindow.fromWebContents(wc)?.close();
+  });
+  wc.on("did-create-window", (w, d) => {
+    w.setMenuBarVisibility(false); guard(w.webContents, true);
+    if (d.frameName === "tc-pip") w.on("page-title-updated", (e) => e.preventDefault());
+    if (/^about:blank\?/.test(d.url)) {            // Teams' Freigabeleiste
+      attachGrip(w, () => `Teams-Freigabeleiste ${shareKey()} - 0x0${remoteOverlay ? " rdp" : ""}`);
+      w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0`);
+      teamsBar = w;
+      // 68 px plus 8 px oberer Abstand bleiben innerhalb des geschützten RDP-Streifens.
+      // Für die aufgeklappte Leiste genug Platz lassen, damit Beschriftungen nicht umbrechen.
+      let last = "", busy = false;
+      const timer = setInterval(async () => {
+        if (w.isDestroyed()) return clearInterval(timer);
+        if (!shareFrame || teamsBar !== w || busy || wc !== webContents.fromFrame(shareFrame)) return;
+        busy = true;
+        const sound = presenterState?.sound;
+        const audio = { enabled: !!sound?.enabled, on: !!sound?.on, busy: !!sound?.busy, error: !!sound?.error };
+        const sync = "window.__tcSound.sync(" + JSON.stringify(audio) + ", true);";
+        const m = await w.webContents.executeJavaScript(SOUND_JS + sync + BAR_FIT_JS).catch(() => null);
+        busy = false;
+        if (!m || w.isDestroyed() || teamsBar !== w || !shareFrame) return;
+        const size = m.compact ? [Math.min(620, Math.max(320, m.width + 20)), 50]
+                               : [Math.min(1100, Math.max(920, m.width + 20)), 68];
+        if (size.join() !== last) { last = size.join(); fit(w, size[0], size[1]); }
+        if (!w.readyForShare) {
+          w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0${remoteOverlay ? " rdp" : ""}`);
+          w.readyForShare = true;
+          if (!TEST) w.showInactive();
+          if (presenterBar && !presenterBar.isDestroyed()) presenterBar.destroy();
+          presenterBar = null;
+          log("Freigabeleiste: Teams-Original", size.join("x"));
+        }
+      }, 140);
+      w.on("closed", () => {
+        clearInterval(timer);
+        if (teamsBar === w) {
+          teamsBar = null;
+          if (showFallback) setTimeout(showFallback, 350);
+        }
+      });
+    }
+  });
+  // Rechtsklick-Menü (Electron bringt keins mit). Teams' eigene Menüs, z. B. auf Nachrichten, haben Vorrang.
+  wc.on("context-menu", (_e, p) => {
+    const t = (p.dictionarySuggestions || []).map((x) => ({ label: x, click: () => wc.replaceMisspelling(x) }));
+    if (p.misspelledWord) t.push({ label: "Add to dictionary", click: () => wc.session.addWordToSpellCheckerDictionary(p.misspelledWord) },
+                                 { type: "separator" });
+    if (p.isEditable) t.push({ role: "cut" }, { role: "copy" }, { role: "paste" },
+                             { label: "Paste as plain text", click: async () => wc.insertText(await clipboard.readText()) }, { role: "selectAll" });
+    else if (p.selectionText) t.push({ role: "copy" });
+    if (isWeb(p.linkURL)) t.push({ type: "separator" },
+      { label: "Link kopieren", click: () => {
+        const name = titleText(p.linkText, p.linkURL) || titleText(p.titleText, p.linkURL) || browserTitle(p.linkURL);
+        return clipboard.write([new ClipboardItem(linkFormats(p.linkURL, name))]);
+      } },
+      { label: "Linkadresse kopieren", click: () => clipboard.writeText(p.linkURL) },
+      { label: "Open link in browser", click: () => shell.openExternal(p.linkURL) });
+    if (p.mediaType === "image") t.push({ type: "separator" }, { label: "Copy image", click: () => wc.copyImageAt(p.x, p.y) },
+                                        { label: "Save image as…", click: () => wc.downloadURL(p.srcURL) });
+    if (t.length) Menu.buildFromTemplate(t).popup({ window: BrowserWindow.fromWebContents(wc) });
+  });
+}
+
+function createWindow(opts, url) {
+  const w = new BrowserWindow(Object.assign({
+    width: 1400, height: 900, icon: ICON, backgroundColor: "#1f1f1f",
+    // Wie im Original: keine Fensterleiste vom System, Teams' eigene Kopfzeile ist die Titelleiste
+    // (Window Controls Overlay – die Web-App rückt Suche und Profil dafür selbst zurecht).
+    titleBarStyle: "hidden", titleBarOverlay: { color: "#1f1f1f", symbolColor: "#ffffff", height: BAR },
+    webPreferences: { preload: PRELOAD, additionalArguments: mainWin ? ["--tc-secondary"] : [], contextIsolation: true, sandbox: true, nodeIntegrationInSubFrames: true,
+                      backgroundThrottling: false },     // versteckt weiterlaufen: Benachrichtigungen, Anrufe
+  }, opts, TEST ? { show: false } : {}));
+  w.setMenuBarVisibility(false);
+  guard(w.webContents);
+  // Fensterknöpfe in der Farbe von Teams' Kopfzeile (hell/dunkel) – nach jedem Laden und Titelwechsel prüfen
+  const tint = () => !w.isDestroyed() && w.webContents.executeJavaScript(`(() => {
+      for (let e = document.elementFromPoint(innerWidth - 4, 4); e; e = e.parentElement) {
+        const c = getComputedStyle(e).backgroundColor, m = /rgba?\\((\\d+), (\\d+), (\\d+)(?:, ([\\d.]+))?/.exec(c);
+        if (m && m[4] !== "0") return m.slice(1, 4).map(Number);
+      } return null; })()`).then((c) => {
+    if (!c || w.isDestroyed()) return;
+    const hex = "#" + c.map((x) => x.toString(16).padStart(2, "0")).join("");
+    w.setTitleBarOverlay({ color: hex, symbolColor: c[0] + c[1] + c[2] > 380 ? "#242424" : "#ffffff", height: BAR });
+  }, () => {});
+  w.webContents.on("did-finish-load", () => setTimeout(tint, 4000));
+  w.on("page-title-updated", () => setTimeout(tint, 500));
+  const id = w.webContents.id;
+  w.on("closed", () => {
+    info.delete(id); inCall.delete(id);
+    if (shareFrame && shareFrame.isDestroyed()) shareEnd();
+    if (!quitting) refill();
+  });
+  w.loadURL(url || HOME);
+  return w;
+}
+
+function makeSpare() {
+  if (spare || quitting || inCall.size || shareFrame) return;      // nie während eines Gesprächs laden (stört das Mikrofon)
+  const w = spare = createWindow({ show: false, width: 1280, height: 860 });
+  info.set(w.webContents.id, {});
+  w.on("closed", () => { if (spare === w) { spare = null; spareReady = false; } });
+}
+function refill() { setTimeout(makeSpare, 350); }
+function syncSpare() {
+  if (currentChat && spare && spareReady && !spare.isDestroyed())
+    spare.webContents.send("tc", { type: "open-chat", chat: currentChat, sync: true });
+}
+function callState(wc, active, fromUi) {
+  const p = info.get(wc.id);
+  if (p && fromUi) p.hasCallUi = true;
+  if (!fromUi && p?.hasCallUi) return;    // Stille darf ein laufendes Gespräch nicht schließen.
+  if (p) {
+    clearTimeout(p.endTimer);
+    if (active) p.call = null;
+  }
+  wc.send("tc", { type: "call-mode", on: active });
+  if (active) inCall.add(wc.id);
+  else {
+    inCall.delete(wc.id);
+    // Nur eigens zum Telefonieren geöffnete Fenster schließen, nie einen bestehenden Chat.
+    if (p?.dedicated && wc !== mainWin.webContents) {
+      p.endTimer = setTimeout(() => {
+        if (wc.isDestroyed() || inCall.has(wc.id) || info.get(wc.id) !== p) return;
+        BrowserWindow.fromWebContents(wc)?.close();
+      }, fromUi ? 180 : 1200);
+    }
+    refill();
+  }
+  log(`Fenster ${wc.id}: Gespräch ${active ? "begonnen" : "beendet"} (${fromUi ? "Teams" : "Audio"})`);
+}
+function reveal(w) {          // übernommenes Reservefenster zeigen, sobald der Chat offen ist
+  const i = w && !w.isDestroyed() && info.get(w.webContents.id);
+  if (!i || i.shown || !i.size) return;
+  i.shown = true;
+  w.setSize(i.size[0], i.size[1]);
+  show(w);
+}
+function popout(p) {          // Chat oder Besprechung im eigenen Fenster
+  const chat = /^(19:[^\/?#\s]+|48:notes)$/.test(p.chat || "") ? p.chat : null;
+  const url = inApp(p.url) ? p.url : chat ? HOME + "l/chat/" + chat + "/conversations" : null;
+  if (!url) return;
+  const call = p.call === "audio" || p.call === "video" ? p.call : null;
+  const size = p.url || call ? [1280, 860] : [560, 820];
+  const dedicated = !!(call || p.url);
+  if (call) {
+    for (const [id, entry] of info) {
+      if (entry.chat !== chat || !entry.dedicated || !entry.call) continue;
+      const existing = webContents.fromId(id);
+      if (existing) { show(BrowserWindow.fromWebContents(existing)); return; }
+    }
+  }
+  if (chat && !p.url && spare && !spare.isDestroyed() && spareReady) {
+    const w = spare;
+    spare = null; spareReady = false;
+    info.set(w.webContents.id, { call, chat, size, dedicated });
+    if (call) reveal(w);
+    w.webContents.send("tc", { type: "open-chat", chat, call });     // content.js meldet "popout-shown"
+    setTimeout(() => reveal(w), 1500);                               // spätestens dann zeigen
+  } else {
+    const w = createWindow({ width: size[0], height: size[1] }, url);  // ohne Reserve: gleich mit der Ziel-Adresse laden
+    info.set(w.webContents.id, { call, chat, dedicated });
+  }
+  if (!dedicated) refill();
+}
+
+// ---------------------------------------------------------------- Nachrichten aus den Teams-Seiten (content.js)
+ipcMain.handle("tc", async (e, msg) => {
+  const wc = e.sender;
+  if (!msg || !isMs(e.senderFrame ? e.senderFrame.url : "")) return;
+  switch (msg.type) {
+    case "popout-info": {
+      const p = info.get(wc.id);
+      if (!p) return { popout: false };
+      // Der Anruf-Auftrag bleibt, bis der Knopf wirklich gedrückt ist: unterwegs lädt Teams Zwischenseiten
+      // (Weiterleitung), die ihn sonst verbrauchen. Nur der Hauptrahmen bekommt ihn.
+      return { popout: true, chat: p.chat, call: e.senderFrame === wc.mainFrame ? p.call : null };
+    }
+    case "popout-shown":
+      reveal(BrowserWindow.fromWebContents(wc));
+      return;
+    case "spare-ready":
+      if (spare && wc === spare.webContents) { spareReady = true; syncSpare(); }
+      return;
+    case "main-chat":           // Reservefenster öffnet vorab denselben Chat: Anrufen und Ausklappen gehen dann sofort
+      if (wc === mainWin.webContents && typeof msg.chat === "string") { currentChat = msg.chat; syncSpare(); }
+      return;
+    case "popout-call-done":
+      if (info.has(wc.id)) info.get(wc.id).call = null;
+      return;
+    case "popout": case "notif-meeting":
+      popout(msg);
+      return { ok: true };
+    case "notif-notify":
+      if (wc !== mainWin.webContents) return { ok: true };     // jedes Teams-Fenster meldet dasselbe: nur das Hauptfenster zeigt Karten
+      return (async () => {
+        const title = String(msg.title || "").slice(0, 200), body = String(msg.body || "").slice(0, 500);
+        const kind = kindOf(title, body);
+        if (kind === "chat" && await dnd()) return { ok: true };
+        notifWc[msg.id] = { wc, frame: e.senderFrame };
+        const theme = await themeOf(wc);
+        await toastSend({ type: "show", id: msg.id, title, body, kind, theme,
+                          icon: /^[A-Za-z0-9+/=]+$/.test(msg.icon || "") ? msg.icon : "" });
+        if (!mainWin.isFocused()) mainWin.flashFrame(true);      // Taskleiste blinkt wie im Original
+        return { ok: true };
+      })().catch((err) => { log("Karte:", String(err && err.message || err).slice(0, 200)); return { ok: false }; });
+    case "notif-reply-result":
+      if (toastWin) toastSend({ type: "reply-result", id: msg.id, ok: !!msg.ok });
+      return;
+    case "notif-close":
+      delete notifWc[msg.id];
+      if (toastWin) toastSend({ type: "close", id: msg.id });
+      return;
+    case "call-ui":
+      if (e.senderFrame === wc.mainFrame) callState(wc, !!msg.active, true);
+      return;
+    case "notif-call":
+      callState(wc, !!msg.active, false);
+      return;
+    case "notif-presenter":
+      if (sameFrame(shareFrame, e.senderFrame) && msg.state) {
+        presenterState = msg.state;
+        if (presenterBar && !presenterBar.isDestroyed())
+          presenterBar.webContents.send("toast", { type: "presenter", state: presenterState });
+      }
+      return;
+    case "notif-share":
+      if (msg.on) {
+        shareStart(e.senderFrame, "", `${msg.width | 0}x${msg.height | 0}`, msg.cropped === true);
+        setTimeout(() => shareSvc("Select", "").catch(() => {}), 3000);     // Auswahl im Dienst nicht länger gelten lassen
+      }
+      else if (sameFrame(shareFrame, e.senderFrame)) { shareEnd(); refill(); log("Freigabe beendet"); }
+      return;
+    case "title-for-url": {
+      if (typeof msg.url !== "string" || msg.url !== (await clipboard.readText()).trim()) return { title: null };
+      // Unter Wayland liefern Browser URL und Titel auch als UTF-16-Lesezeichen.
+      try {
+        const [item] = await clipboard.read();
+        const type = item?.types.find(t => t.endsWith('format="text/x-moz-url"'));
+        if (type) {
+          const data = await item.getType(type);
+          const [url, label] = Buffer.from(await data.arrayBuffer()).toString("utf16le").split(/\r?\n/);
+          const title = titleText(label?.replace(/\0+$/, ""), url);
+          if (url === msg.url && title) return { title };
+        }
+      } catch { /* Ohne Lesezeichen bleibt die lokale Titelsuche. */ }
+      return { title: browserTitle(msg.url) };
+    }
+    case "diag": case "notif-diag":
+      log(`[Fenster ${wc.id}] ${msg.text}`);
+      return;
+  }
+});
+
+// ---------------------------------------------------------------- Start
+let PRELOAD = "";
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.whenReady().then(() => {
+  // preload.js zusammensetzen (hook.js -> Seitenkontext, content.js -> isolierte Welt)
+  const read = (f) => fs.readFileSync(path.join(ROOT, "extension", f), "utf8");
+  PRELOAD = path.join(app.getPath("userData"), "preload.js");
+  fs.writeFileSync(PRELOAD, fs.readFileSync(path.join(__dirname, "preload.js"), "utf8")
+    .replace("__HOOK__", () => JSON.stringify(SOUND_JS + read("hook.js"))).replace("__CONTENT__", () => read("content.js")));
+
+  const ses = session.defaultSession;
+  const ALLOWED = new Set(["media", "notifications", "fullscreen", "display-capture", "clipboard-read",
+                           "clipboard-sanitized-write", "speaker-selection", "window-management", "pointerLock",
+                           "idle-detection"]);      // Präsenz nach Leerlauf/Sperre statt nach Fensterfokus
+  ses.setSpellCheckerLanguages(["en-US", "de"]);
+  ses.setPermissionRequestHandler((wc, perm, cb, d) => cb(ALLOWED.has(perm) && isMs(d.requestingUrl || wc.getURL())));
+  ses.setPermissionCheckHandler((_wc, perm, origin) => ALLOWED.has(perm) && isMs(origin));
+  // Bildschirmfreigabe: unter Wayland fragt der Portal-Dialog von Plasma, was geteilt wird
+  ses.setDisplayMediaRequestHandler(async (req, cb) => {
+    try {
+      if (audioRequest?.allow && sameFrame(audioRequest.frame, req.frame) && sameFrame(shareFrame, req.frame)) {
+        const ok = req.audioRequested && Date.now() <= audioRequest.expires;
+        audioRequest.allow = false;
+        // Chromium verlangt bei getDisplayMedia ein Videoziel. Nur lokal den
+        // eigenen Frame verwenden. Die Hilfsspur wird sofort verworfen.
+        return cb(ok ? { video: req.frame, audio: "loopback" } : {});
+      }
+      // audioRequested gibt nur an, ob Chromium eine Tonspur liefern kann.
+      // Ohne die Bestätigung in unserer Auswahl bleibt der Computerton aus.
+      const includeSound = req.audioRequested && await req.frame.executeJavaScript(
+        "window.__tcSound?.takePreference() === true").catch(() => false);
+      const pick = await pickSource(webContents.fromFrame(req.frame), req.audioRequested, includeSound);
+      if (pick === null) return cb({});                                  // in der eigenen Auswahl abgebrochen
+      if (pick === undefined && TEST) return cb({ video: req.frame });   // Prüfung: die eigene Seite als Quelle
+      sharePick = pick || null;
+      if (pick) await shareSvc("Select", pick.id);                       // gilt im Dienst 20 s: für Vorschau- und Aufnahme-Sitzung
+      else preNodes = new Set(castNodes(await pwDump()).map((o) => o.id));   // Plasma-Dialog: Ziel später aus den Streams lesen
+      const src = await desktopCapturer.getSources({ types: ["screen", "window"] });
+      if (!src[0]) throw new Error("keine Quelle");
+      const geometry = pick?.controls && pick.name === "Virtual-Remote Monitor" ? { w: pick.w, h: pick.h } : null;
+      await req.frame.executeJavaScript("window.__tcRemoteGeometry = " + JSON.stringify(geometry)).catch(() => {});
+      cb(pick?.audio ? { video: src[0], audio: "loopback" } : { video: src[0] });
+    } catch (e) {
+      log("Freigabe:", String(e && e.message || e).slice(0, 200));
+      sharePick = null;
+      try { cb({}); } catch {}                                           // abgebrochen oder gescheitert: Anfrage ablehnen
+    }
+  });
+  ses.webRequest.onBeforeSendHeaders({ urls: ["https://login.microsoftonline.com/*"] }, (d, cb) => {
+    ssoHeader(d.url).then((c) => { if (c) d.requestHeaders["X-Ms-Refreshtokencredential"] = c; },
+                          (e) => log("Broker:", String(e.message || e).slice(0, 200)))
+      .finally(() => cb({ requestHeaders: d.requestHeaders }));
+  });
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "Teams", submenu: [
+    { role: "reload" }, { role: "forceReload" }, { role: "toggleDevTools" }, { type: "separator" },
+    { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" },
+    { label: "Quit", accelerator: "Ctrl+Q", click: () => { quitting = true; app.quit(); } } ] }]));
+
+  const STATE = path.join(app.getPath("userData"), "window.json");
+  let st = {};
+  try { st = JSON.parse(fs.readFileSync(STATE, "utf8")); } catch {}
+  const size = st.width >= 720 && st.height >= 500 ? { width: st.width, height: st.height } : {};
+  mainWin = createWindow(Object.assign({ show: !process.argv.includes("--hidden"), minWidth: 720, minHeight: 500 }, size),
+                         linkFrom(process.argv) || HOME);
+  wantMax = !!st.maximized;
+  if (mainWin.isVisible()) show(mainWin);
+  const saveState = () => { try { fs.writeFileSync(STATE, JSON.stringify(Object.assign(mainWin.getNormalBounds(),
+                                                    { maximized: mainWin.isMaximized() }))); } catch {} };
+  mainWin.on("close", (e) => { saveState(); if (!quitting) { e.preventDefault(); mainWin.hide(); } });   // läuft versteckt weiter
+  mainWin.on("focus", () => mainWin.flashFrame(false));
+  mainWin.webContents.once("did-finish-load", () => setTimeout(makeSpare, 800));
+  mainWin.on("page-title-updated", () => {
+    const n = unread();
+    app.setBadgeCount(n);
+    if (tray) tray.setToolTip(n ? `Microsoft Teams – ${n} unread` : "Microsoft Teams");
+  });
+
+  if (!TEST) tray = new Tray(ICON);
+  if (tray) tray.setToolTip("Microsoft Teams");
+  if (tray) tray.setContextMenu(Menu.buildFromTemplate([
+    { label: "Open Teams", click: () => show(mainWin) },
+    { label: "Hide", click: () => mainWin.hide() },
+    { type: "separator" },
+    { label: "Reload", click: () => mainWin.webContents.reload() },
+    { label: "Quit", click: () => { quitting = true; app.quit(); } },
+  ]));
+  if (tray) tray.on("click", toggle);
+
+  // Meta+Shift+T: anzeigen/verstecken. Meta+Shift+M: Mikrofon stumm/an – Strg+Umschalt+M geht direkt an das
+  // Gesprächsfenster, ohne es nach vorn zu holen.
+  const keys = {
+    "Super+Shift+T": toggle,
+    "Super+Shift+M": () => {
+      const wins = BrowserWindow.getAllWindows();
+      const w = wins.find((x) => /^Anruf – /.test(x.getTitle())) || mainWin;
+      for (const type of ["keyDown", "keyUp"]) w.webContents.sendInputEvent({ type, keyCode: "M", modifiers: ["control", "shift"] });
+    },
+  };
+  for (const [k, fn] of TEST ? [] : Object.entries(keys)) { try { if (!globalShortcut.register(k, fn)) log("Kürzel nicht frei:", k); } catch (e) { log("Kürzel:", k, e.message); } }
+
+  app.on("second-instance", (_e, argv) => {
+    // Prüfung der Karten ohne echte Nachricht: teams-app --toast-test [chat|meeting|call]
+    if (argv.includes("--toast-test"))      // Chromium sortiert die Argumente um, darum nur nach dem Wort suchen
+      return toastSend({ type: "show", id: "test" + Date.now(), kind: ["meeting", "call"].find((k) => argv.includes(k)) || "chat",
+                         icon: "", title: "Mustermann, Max", body: "Das ist eine Testkarte der Teams-App." });
+    const st = argv.find((a) => a.startsWith("--share-test="));      // Rahmen und Leiste 8 s zeigen: --share-test=DP-1
+    if (st) return shareStart(null, st.slice(13), "0x0").then(() => setTimeout(() => { if (!shareFrame) shareEnd(); }, 8000));
+    const u = linkFrom(argv);
+    if (u) mainWin.loadURL(u);
+    show(mainWin);
+  });
+});
+app.on("before-quit", () => { quitting = true; });
+app.on("window-all-closed", () => {});      // Tray hält die App am Leben

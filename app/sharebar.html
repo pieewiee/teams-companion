@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Teams-Freigabeleiste</title>
+<style>
+  * { box-sizing: border-box }
+  html, body { margin: 0; background: transparent; overflow: hidden }
+  :root { color-scheme: light dark; --surface: #fff; --text: #242424; --muted: #616161; --line: #dedede;
+    --hover: #f0f0f0; --on: #5b5fc7; --stop: #c4314b; --selected: #ebebff }
+  @media (prefers-color-scheme: dark) {
+    :root { --surface: #242424; --text: #fff; --muted: #d6d6d6; --line: #525252;
+      --hover: #383838; --on: #b6baff; --stop: #ff899a; --selected: #35354c }
+  }
+  body { font: 400 12px/16px "Segoe UI", system-ui, sans-serif; color: var(--text); user-select: none }
+  #bar { display: inline-flex; height: 64px; padding: 1px 5px 1px 0; align-items: center; gap: 2px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px; white-space: nowrap }
+  button { font: inherit; background: transparent; border: none; border-radius: 6px; cursor: pointer;
+    height: 56px; min-width: 58px; padding: 0 9px; color: inherit; display: grid; place-content: center;
+    justify-items: center; gap: 3px }
+  svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.55;
+    stroke-linejoin: round; stroke-linecap: round }
+  button[aria-pressed=true] { color: var(--on); background: var(--selected) }
+  button:hover:enabled { background: var(--hover) }
+  button:disabled { opacity: .48; cursor: default }
+  button[hidden], #status, .small button, .small .divider, .small time { display: none }
+  #grip { display: grid; width: 42px; min-width: 42px; height: 100%; color: var(--muted); cursor: grab; touch-action: none }
+  #grip:active { cursor: grabbing }
+  #pin { min-width: 40px; height: 44px; padding: 6px }
+  .divider { width: 1px; background: var(--line); height: 30px; margin: 0 5px }
+  #stop { height: 38px; padding: 0 13px; display: flex; align-items: center;
+    color: var(--stop); border: 1px solid var(--line); font-size: 14px; font-weight: 600; margin: 0 5px }
+  #stop:hover { color: #fff; background: #c4314b; border-color: #c4314b }
+  #bar.small { height: 46px; padding-right: 14px; gap: 6px }
+  .small #status { display: block; font-size: 14px }
+  .small #stop { display: none }
+  i { width: 13px; height: 13px; background: #e73357; border-radius: 50%; margin: 0 5px 0 0;
+      border: 3px solid var(--surface); outline: 1px solid var(--line) }
+  time { font-size: 14px; font-variant-numeric: tabular-nums; margin-right: 10px }
+  .slash { display: none }
+  [aria-pressed=false] .slash { display: block }
+</style>
+<div id="bar" data-tc-panel role="toolbar" aria-label="Präsentation">
+  <button id="grip" data-tc-grip title="Freigabeleiste verschieben" aria-label="Freigabeleiste verschieben">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="3"><path style="stroke-width:3" d="M9 6h.1M15 6h.1M9 12h.1M15 12h.1M9 18h.1M15 18h.1"/></svg>
+  </button>
+  <i></i><time>00:00</time><span id="status">Sie teilen Ihren Bildschirm</span>
+  <button id="camera" disabled><svg viewBox="0 0 24 24"><rect x="2" y="5" width="13" height="14" rx="3"/><path d="M15 10l7-4v12l-7-4"/><path class="slash" d="M2 2l20 20"/></svg>Kamera</button>
+  <button id="mic" disabled><svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6"/><path class="slash" d="M2 2l20 20"/></svg>Mikro</button>
+  <span class="divider"></span>
+  <button id="sound" disabled><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3zM16 8q4 4 0 8M19 5q6 7 0 14"/><path class="slash" d="M2 2l20 20"/></svg><span>Sound</span></button>
+  <button id="motion" disabled><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 8l6 4-6 4z"/></svg>Optimieren</button>
+  <button id="pause" hidden><svg viewBox="0 0 24 24"><path d="M8 4v16M16 4v16" stroke-width="3"/></svg><span>Pause</span></button>
+  <span class="divider"></span>
+  <button id="chat" hidden><svg viewBox="0 0 24 24"><path d="M5 18a9 9 0 1 1 4 2l-6 1zM8 10h8M8 14h5"/></svg>Chat</button>
+  <button id="meeting" title="Besprechung anzeigen"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 8h20M15 8v12"/></svg>Besprechung</button>
+  <button id="stop" title="Präsentation beenden">Freigabe beenden</button>
+  <button id="pin" aria-pressed="false" title="Leiste anheften" aria-label="Leiste anheften">
+    <svg viewBox="0 0 24 24"><path d="M14 3l7 7-3 1-4 5-1 4-9-9 4-1 5-4zM8 16l-6 6"/></svg>
+  </button>
+</div>
+<script>
+"use strict";
+const bar = document.getElementById("bar"), pin = document.getElementById("pin");
+let timer = 0, pinned = false;
+const started = Date.now(), clock = document.querySelector("time");
+setInterval(() => {
+  const seconds = Math.floor((Date.now() - started) / 1000);
+  clock.textContent = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, "0")).join(":");
+}, 1000);
+function size() {
+  const r = bar.getBoundingClientRect();
+  tc.send({ type: "bar-size", w: Math.ceil(r.width), h: Math.ceil(r.height) });
+}
+function expand() { clearTimeout(timer); bar.classList.remove("small"); size(); }
+function idle() {
+  clearTimeout(timer);
+  if (!pinned) timer = setTimeout(() => {
+    if (!bar.matches(":hover")) { bar.classList.add("small"); size(); }
+  }, 4000);
+}
+bar.onmouseenter = e => { if (!document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-tc-grip]")) expand(); };
+bar.onpointermove = e => { if (!e.buttons && bar.classList.contains("small") && !e.target.closest("[data-tc-grip]")) expand(); };
+bar.onmouseleave = idle;
+bar.onclick = e => {
+  const b = e.target.closest("button");
+  if (!b || b.disabled || b.id === "grip") return;
+  if (b === pin) {
+    pinned = !pinned;
+    pin.setAttribute("aria-pressed", pinned);
+    pin.title = pinned ? "Leiste lösen" : "Leiste anheften";
+    pin.setAttribute("aria-label", pin.title);
+    idle();
+  } else tc.send(b.id === "stop" ? { type: "share-stop" } : { type: "presenter", action: b.id });
+};
+tc.on(m => {
+  if (m.type !== "presenter") return;
+  if (m.window) document.getElementById("status").textContent = "Sie teilen ein Fenster";
+  for (const id of ["camera", "mic", "chat", "motion", "sound", "pause"]) {
+    const b = document.getElementById(id), item = m.state?.[id];
+    b.hidden = !item && (id === "chat" || id === "pause");
+    b.disabled = !item?.enabled;
+    b.title = item?.title || (b.disabled ? "In der Besprechung nicht verfügbar" : b.textContent.trim());
+    if (item?.on == null) b.removeAttribute("aria-pressed");
+    else b.setAttribute("aria-pressed", !!item.on);
+    if (id === "sound") b.querySelector("span").textContent = item?.busy ? "Verbinden …" :
+      item?.error ? "Erneut versuchen" : item?.on ? "Sound an" : "Sound";
+    if (id === "pause") b.querySelector("span").textContent = item?.on ? "Fortsetzen" : "Pause";
+  }
+  size();
+});
+size(); idle();
+</script>
+</html>

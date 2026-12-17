@@ -1,0 +1,7 @@
+{
+  "name": "net.local.teams_companion",
+  "description": "Teams-Begleiter",
+  "path": "@HOME@/.local/bin/teams-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://hjeaaaiebclkmccpehhhgdeodcajoihh/"]
+}

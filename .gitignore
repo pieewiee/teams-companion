@@ -1,0 +1,12 @@
+__pycache__/
+private/
+
+# Lokale Laufzeitdaten und Zugangsdaten
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+node_modules/

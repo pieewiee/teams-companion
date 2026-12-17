@@ -1,0 +1,7 @@
+#!/bin/bash
+# Startet Teams als eigenständige App. Electron liegt unter ~/.local/share/teams-app/electron (siehe install.sh).
+P="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+E="$HOME/.local/share/teams-app/electron/electron"
+[ -x "$E" ] || { echo "Electron fehlt: $E" >&2; exit 1; }
+export CHROME_DESKTOP=teams-app.desktop
+exec "$E" "$P/app" "$@"

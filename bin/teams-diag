@@ -1,0 +1,19 @@
+#!/bin/bash
+# Diagnose des Teams-Begleiters: Dienste, aktueller Zustand (Erweiterung + Fenster) und letzte Ereignisse.
+# Aufruf: teams-diag [Minuten]   (Standard: 60)
+MIN=${1:-60}
+echo "== Dienste"
+for s in teams-companion teams-toast; do printf '  %-16s %s\n' "$s" "$(systemctl --user is-active $s.service)"; done
+printf '  %-16s %s\n' native-host "$(pgrep -f teams-native-host >/dev/null && echo verbunden || echo 'NICHT verbunden (Erweiterung aus?)')"
+
+echo "== Zustand jetzt"
+T=$(date '+%F %T')
+gdbus call --session --dest net.local.TeamsToast --object-path / --method net.local.TeamsToast.Control dump >/dev/null 2>&1
+gdbus call --session --dest org.kde.kglobalaccel --object-path /component/kwin \
+    --method org.kde.kglobalaccel.Component.invokeShortcut TeamsDump >/dev/null 2>&1
+sleep 2
+journalctl --user -u teams-toast.service --since "$T" --no-pager -o cat | grep -a 'DIAG' | sed 's/^DIAG /  /'
+
+echo "== Ereignisse der letzten $MIN Minuten"
+journalctl --user -u teams-toast.service -u teams-companion.service --since "-${MIN}min" --until "$T" --no-pager \
+    -o short-iso | grep -av 'remains running\|left-over process\|unclean termination' | cut -c12-19,52- | tail -80
