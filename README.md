@@ -7,12 +7,12 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 - Open chats and calls in separate windows. Call windows close when you hang up.
 - Share a screen or window with a red border and a draggable presenter toolbar. Turn computer audio on or off at any point without restarting the share.
 - Reply to messages and handle incoming calls from desktop notifications. Extra windows suppress duplicate notification sounds.
-- Paste a URL as a clickable page title. The app checks the clipboard first, then looks for an exact URL match in the default local Edge, Chrome, or Chromium history. It does not fetch the page. If no title is available, the URL stays visible.
+- Paste a URL immediately. The app adds a clickable title only while the link and caret remain in place. It checks the clipboard first, then looks for an exact URL match in the default local Edge, Chrome, or Chromium history. It does not fetch the page. If no title is available, the URL stays visible.
 - Open `msteams:` links and use an existing Microsoft Identity Broker for sign-in.
 
 ## Installation
 
-The client requires KDE Plasma 6, KWin, PipeWire, the KDE desktop portal, Python 3 with PyGObject, GStreamer with PipeWire support, KDE configuration tools, and `qdbus-qt6`. It has been tested with Electron 45.6.1 on Linux x86-64.
+The client requires KDE Plasma 6, KWin, PipeWire with the PulseAudio interface, `pactl`, `parec`, the KDE desktop portal, Python 3 with PyGObject, GStreamer with PipeWire support, KDE configuration tools, and `qdbus-qt6`. It has been tested with Electron 45.6.1 on Linux x86-64.
 
 **Before installing**, back up any custom settings in `~/.config/xdg-desktop-portal/kde-portals.conf`. The installer replaces this file, installs KWin rules, registers Teams links, enables autostart, and removes the legacy Teams Toast integration.
 
@@ -41,15 +41,27 @@ Closing the main window leaves Teams running in the background.
 
 ## Screen sharing and privacy
 
-**Sound shares the entire system output**, even when you share a single window. Other applications and notifications may be audible. With Sound off, the share carries a silent audio track.
+The expanded toolbar has three extra controls.
+
+- **Wechseln** switches between a screen and a window while keeping the outgoing video track and audio selection. The last frame stays visible during selection. Cancel to continue with the original source.
+- **Vorschau** shows a small local preview of the outgoing image before video encoding. Click again to hide it.
+- **Tonquelle** shares one active playback stream or the whole system output. Start playback first to make an application appear. Choosing a source turns its sound on immediately. Muting and unmuting retains the selected stream for the current share. If it disappears, choose another stream.
+
+**Sound defaults to the entire system output** when no application has been selected. Even a single-window share can then include audio from other apps. With sound off, the outgoing audio track carries silence.
+
+During a presentation, the client hides its notification cards and requests Do Not Disturb from Plasma. It releases its own request when sharing ends. Plasma exceptions can still apply.
 
 When you share a full screen over KRdp with the toolbar enabled, the client crops 80 logical pixels from the top and 8 from each remaining edge to keep the controls and borders out of the shared image. Window shares retain the full window.
 
 The built-in picker uses the KDE desktop portal. If the integration is unavailable, the system picker handles source selection.
 
+## Call audio
+
+Right-click the Teams tray icon to choose **Lautsprecher** (speaker) and **Mikrofon** (microphone). The client remembers the PipeWire device names and moves Teams streams back when those devices reconnect. Choose **Systemstandard** to follow the desktop default again. These choices leave the system defaults and screen-share audio capture alone.
+
 ## Local tests
 
-The tests use sample data and local HTML pages. The window tests require a graphical session.
+The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for clipboard and device tests. It also needs `kwin_wayland`, `dbus-run-session`, WirePlumber and `pacat`.
 
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"
@@ -57,6 +69,7 @@ ELECTRON_RUN_AS_NODE=1 "$E" tests/link-title.js
 ELECTRON_RUN_AS_NODE=1 "$E" tests/presenter-placement.js
 "$E" tests/call-windows.js
 "$E" tests/share-sound.js
+./tests/isolated.sh
 ```
 
 ## Project layout

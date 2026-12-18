@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="de">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
 <title>Teams-Freigabeleiste</title>
 <style>
   * { box-sizing: border-box }
@@ -32,6 +32,7 @@
     color: var(--stop); border: 1px solid var(--line); font-size: 14px; font-weight: 600; margin: 0 5px }
   #stop:hover { color: #fff; background: #c4314b; border-color: #c4314b }
   #bar.small { height: 46px; padding-right: 14px; gap: 6px }
+  .small [data-tc-tools] { display: none !important }
   .small #status { display: block; font-size: 14px }
   .small #stop { display: none }
   i { width: 13px; height: 13px; background: #e73357; border-radius: 50%; margin: 0 5px 0 0;
@@ -104,11 +105,12 @@ tc.on(m => {
     if (item?.on == null) b.removeAttribute("aria-pressed");
     else b.setAttribute("aria-pressed", !!item.on);
     if (id === "sound") b.querySelector("span").textContent = item?.busy ? "Verbinden …" :
-      item?.error ? "Erneut versuchen" : item?.on ? "Sound an" : "Sound";
+      item?.error ? "Erneut versuchen" : item?.appSelected ? (item.appId ? "App-Ton an" : "App-Ton aus") : item?.on ? "Sound an" : "Sound";
     if (id === "pause") b.querySelector("span").textContent = item?.on ? "Fortsetzen" : "Pause";
   }
   size();
 });
+new ResizeObserver(size).observe(bar);
 size(); idle();
 </script>
 </html>

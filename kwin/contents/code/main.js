@@ -88,7 +88,7 @@ function adopt(w) {
     const topOnly = p[4] === "rdp" && !win;
     let center = null, offsetY = 8, drag = null;
     function place() {
-        if (!isOurs(w)) return;
+        if (ours.indexOf(o) === -1) return;
         let t;
         try { t = target(kind, p[2], area(), w.frameGeometry); } catch (e) { return; }    // geteiltes Fenster ist weg
         const f = w.frameGeometry;
@@ -105,7 +105,7 @@ function adopt(w) {
     }
     if (kind == BAR) {
         function follow() {
-            if (!drag || !isOurs(w)) return;
+            if (!drag || ours.indexOf(o) === -1) return;
             const g = area(), cursor = workspace.cursorPos;
             center = cursor.x - g.x - drag.x + w.frameGeometry.width / 2;
             offsetY = cursor.y - g.y - drag.y;
@@ -116,8 +116,18 @@ function adopt(w) {
             drag = null;
             workspace.cursorPosChanged.disconnect(follow);
         }
-        w.captionChanged.connect(function () {
-            if (!isOurs(w)) return;
+        w.captionChanged.connect(function onCaption() {
+            if (ours.indexOf(o) === -1) return;
+            const updated = w.caption.split(" ");
+            if (updated[1] !== p[1] || updated[4] !== p[4] && (updated[4] === "rdp" || p[4] === "rdp")) {
+                release();
+                w.captionChanged.disconnect(onCaption);
+                w.frameGeometryChanged.disconnect(place);
+                if (win) { try { win.frameGeometryChanged.disconnect(place); } catch (e) {} }
+                ours = ours.filter(function (item) { return item !== o; });
+                adopt(w);
+                return;
+            }
             if (w.caption.indexOf(" moving") < 0) { release(); return; }
             if (drag) return;
             const f = w.frameGeometry, cursor = workspace.cursorPos;

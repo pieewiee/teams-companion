@@ -3,6 +3,17 @@
 // hook.js kommt in den Seitenkontext, content.js läuft hier mit einem Ersatz für chrome.runtime (-> main.js).
 const { ipcRenderer, webFrame } = require("electron");
 
+
+window.addEventListener("click", e => {
+  const tool = e.target.closest?.("[data-tc-tool]");
+  if (!tool || !e.isTrusted) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  ipcRenderer.send("tc-share-tool", tool.dataset.tcTool);
+}, true);
+ipcRenderer.on("tc-pcm", (_, id, bytes) => {
+  window.postMessage({ __tc: "share-pcm", id, bytes }, location.origin);
+});
 // Nur echte Bedienung darf laufende Freigaben um Computerton ergänzen.
 // Auch die von Teams geöffnete about:blank-Leiste hat diesen Preload.
 window.addEventListener("click", e => {

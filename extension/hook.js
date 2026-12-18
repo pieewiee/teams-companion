@@ -5,13 +5,9 @@
   if (!Orig || Orig.__tc) return;
   const live = new Map();
 
-  // Teams zeigt bei aktivem Fenster nur eine Einblendung im Fenster. Es soll aber immer eine
-  // Benachrichtigung schicken (-> Karte unten rechts). Daher: Fenster gilt für Teams als nicht aktiv.
-  const realHasFocus = Document.prototype.hasFocus;
-  Document.prototype.hasFocus = function () { return false; };
   const normT = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
   function viewingChatOf(title) {       // liest du genau diesen Chat gerade? dann keine Karte
-    if (!realHasFocus.call(document) || document.visibilityState !== "visible") return false;
+    if (!document.hasFocus() || document.visibilityState !== "visible") return false;
     const t = normT(document.querySelector('[data-tid="chat-title"]')?.textContent);
     const w = normT(title);
     return !!t && !!w && (t === w || t.includes(w) || w.includes(t));
@@ -170,6 +166,7 @@
     mic: "microphone-button", camera: "video-button", sound: "share-system-audio-button",
     motion: "optimise-video-content", pause: "pause-screenshare-button", chat: "chat-button",
   };
+  let presenting = false;
   let shared = [], sound = [], timer = 0, lastState = "", motion = null;
   const mutedHere = new Set();
   let systemAudio = null;
@@ -275,52 +272,140 @@
       return copy;
     };
   }
-  // KRdp und Teams empfangen dasselbe KWin-Bild. Nur im Teams-Stream Platz für
-  // die lokale Bedienleiste und die vier Ränder aussparen, bevor Teams ihn bekommt.
+  // Teams and its clones keep one video track. The picker can replace the
+  // reader without renegotiating the call or exposing the picker to viewers.
   let stopRemoteSource = null;
   function remoteStream(stream, source, geometry) {
-    const processor = new MediaStreamTrackProcessor({ track: source, maxBufferSize: 1 });
     const output = new MediaStreamTrackGenerator({ kind: "video" });
-    const abort = new AbortController();
-    const transform = new TransformStream({
-      transform(frame, controller) {
-        try {
-          const r = frame.visibleRect;
-          // Nach einer Größenänderung mit geänderter Skalierung nicht versehentlich den Rand zeigen.
-          const even = x => Math.ceil(x / 2) * 2;
-          const x = even(8 * r.width / geometry.w);
-          const y = even(80 * r.height / geometry.h);
-          const bottom = even(8 * r.height / geometry.h);
-          const visibleRect = { x: r.x + x, y: r.y + y, width: r.width - 2*x, height: r.height - y - bottom };
-          controller.enqueue(new VideoFrame(frame, { visibleRect, displayWidth: visibleRect.width, displayHeight: visibleRect.height }));
-        } finally { frame.close(); }
+    const writer = output.writable.getWriter();
+    let current, last, closed = false, hold = false, switching = false, timestamp = -1;
+    function frameForShare(frame, geometry) {
+      const options = { timestamp: Math.max(timestamp + 1, frame.timestamp) };
+      if (geometry?.w > 320 && geometry?.h > 240) {
+        const r = frame.visibleRect;
+        const even = x => Math.ceil(x / 2) * 2;
+        const x = even(8 * r.width / geometry.w);
+        const y = even(80 * r.height / geometry.h);
+        const bottom = even(8 * r.height / geometry.h);
+        const rect = { x: r.x + x, y: r.y + y, width: r.width - 2*x, height: r.height - y - bottom };
+        Object.assign(options, { visibleRect: rect, displayWidth: rect.width, displayHeight: rect.height });
       }
-    });
-    const stop = () => { abort.abort(); source.stop(); };
-    source.addEventListener("ended", () => abort.abort(), { once: true });
-    processor.readable.pipeThrough(transform).pipeTo(output.writable, { signal: abort.signal })
-      .catch(() => {}).finally(() => {
-        source.stop();
-        if (stopRemoteSource === stop) {
-          stopRemoteSource = null;
-          for (const t of shared.slice()) { t.stop(); t.dispatchEvent(new Event("ended")); }
+      return new VideoFrame(frame, options);
+    }
+    function release(reader) {
+      if (!reader) return;
+      reader.source.stop();
+      reader.pipe.cancel().catch(() => {});
+    }
+    function finish(reader) {
+      if (reader !== current || closed) return;
+      for (const t of shared.slice()) { t.stop(); t.dispatchEvent(new Event("ended")); }
+    }
+    async function pump(reader) {
+      try {
+        while (!closed && reader === current) {
+          const { value: frame, done } = await reader.pipe.read();
+          if (done) break;
+          try {
+            if (hold || closed || reader !== current) continue;
+            const next = frameForShare(frame, reader.geometry);
+            timestamp = next.timestamp;
+            last?.close();
+            last = next.clone();
+            await writer.write(next);
+          } finally { frame.close(); }
         }
-      });
+      } catch { /* source lost or stopped */ }
+      finally { finish(reader); }
+    }
+    function readerFor(track, geometry) {
+      const processor = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 });
+      return { source: track, geometry, pipe: processor.readable.getReader() };
+    }
+    function stop() {
+      closed = true;
+      release(current);
+      last?.close(); last = null;
+      writer.close().catch(() => {});
+      if (window.__tcPresentation === controls) delete window.__tcPresentation;
+    }
+    const controls = {
+      hold(value) { hold = value; },
+      preview() {
+        if (!last || closed) return null;
+        const canvas = document.createElement("canvas");
+        canvas.width = 320;
+        canvas.height = Math.min(480, Math.max(1, Math.round(320 * last.displayHeight / last.displayWidth)));
+        canvas.getContext("2d").drawImage(last, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL("image/jpeg", .78);
+      },
+      async switchSource() {
+        if (closed || switching) return false;
+        switching = true;
+        hold = true;
+        let extra, next;
+        try {
+          extra = await origGDM.call(navigator.mediaDevices, { video: true, audio: false });
+          const track = extra.getVideoTracks()[0];
+          if (closed || !track) return false;
+          const geometry = window.__tcRemoteGeometry;
+          window.__tcRemoteGeometry = null;
+          next = readerFor(track, geometry);
+          // Keep the previous source alive until the replacement delivers a frame.
+          let timeout;
+          const result = await Promise.race([next.pipe.read(), new Promise(resolve => {
+            timeout = setTimeout(() => resolve(null), 6500);
+          })]).finally(() => clearTimeout(timeout));
+          if (!result?.value || closed) { result?.value?.close(); return false; }
+          const frame = result.value;
+          try {
+            const first = frameForShare(frame, geometry);
+            const size = { width: frame.displayWidth, height: frame.displayHeight, cropped: !!geometry };
+            timestamp = first.timestamp;
+            last?.close(); last = first.clone();
+            await writer.write(first);
+            if (closed) return false;
+            const previous = current;
+            current = next;
+            release(previous);
+            pump(next);
+            return size;
+          } finally { frame.close(); }
+        } catch { return false; }
+        finally {
+          if (next && current !== next) release(next);
+          for (const t of extra?.getTracks() || []) if (t !== current.source) t.stop();
+          switching = false;
+          hold = false;
+        }
+      }
+    };
+    current = readerFor(source, geometry);
     stopRemoteSource = stop;
+    window.__tcPresentation = controls;
     output.contentHint = source.contentHint;
     stream.removeTrack(source);
     stream.addTrack(output);
+    pump(current);
     return output;
   }
   const MD = window.MediaDevices && MediaDevices.prototype, origGDM = MD && MD.getDisplayMedia;
   // Teams kopiert die Spuren beim Start. Eine feste Web-Audio-Ausgabe bedient
   // auch diese Kopien. Ohne Freigabe des Tons ist gar keine Quelle verbunden.
+  const startAudioBlock = window.AudioBufferSourceNode?.prototype.start;
   function prepareSystemAudio(stream) {
     const context = new AudioContext({ sampleRate: 48000 });
     const output = context.createMediaStreamDestination();
+    // Continue sending actual zero samples when muted so a remote decoder
+    // does not synthesize the last audible signal as packet loss concealment.
+    const silence = context.createConstantSource();
+    silence.offset.value = 0;
+    silence.connect(output);
+    silence.start();
     const initial = stream.getAudioTracks()[0];
     let input = null, node = null, closed = false, busy = false, error = false;
     function disconnect() {
+      appId = null;
       node?.disconnect();
       node = null;
       input?.stop();
@@ -337,10 +422,47 @@
         updatePresenter();
       }, { once: true });
     }
+    // PCM from the chosen PulseAudio playback stream. Schedule short blocks
+    // with limited lookahead. Disconnect the gain node immediately on mute.
+    let appId = null, playAt = 0, appSelected = false;
+    async function application(id) {
+      if (closed || busy) return false;
+      disconnect();
+      appSelected = id !== null;
+      if (appSelected) {
+        await context.resume();
+        if (closed) return false;
+        node = context.createGain();
+        node.connect(output);
+        appId = id;
+        playAt = 0;
+      }
+      error = false;
+      updatePresenter();
+      return true;
+    }
+    function samples(e) {
+      if (closed || !appId || e.source !== window || e.data?.__tc !== "share-pcm" || e.data.id !== appId) return;
+      const bytes = e.data.bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.length < 4 || bytes.length % 4 || bytes.length > 384000) return;
+      const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+      if (playAt > context.currentTime + 0.25) return;
+      const buffer = context.createBuffer(2, pcm.length / 2, 48000);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < data.length; i++) data[i] = pcm[2*i + ch] / 32768;
+      }
+      const block = context.createBufferSource();
+      block.buffer = buffer;
+      block.connect(node);
+      if (playAt < context.currentTime) playAt = context.currentTime + 0.06;
+      startAudioBlock.call(block, playAt);
+      playAt += buffer.duration;
+    }
     async function toggle() {
       if (closed || busy) return;
       error = false;
-      if (input) {
+      if (input || appId) {
         disconnect();
         updatePresenter();
         return;
@@ -371,7 +493,12 @@
       if (closed) return;
       closed = true;
       disconnect();
-      if (window.__tcSound.toggle === toggle) delete window.__tcSound.toggle;
+      window.removeEventListener("message", samples);
+      if (window.__tcSound.toggle === toggle) {
+        delete window.__tcSound.toggle;
+        delete window.__tcSound.application;
+      }
+      silence.stop();
       context.close().catch(() => {});
     }
     try {
@@ -379,14 +506,16 @@
       stream.addTrack(output.stream.getAudioTracks()[0]);
       if (initial) stream.removeTrack(initial);
       window.__tcSound.toggle = toggle;
+      window.__tcSound.application = application;
+      window.addEventListener("message", samples);
     } catch (e) { close(); throw e; }
     return {
       close,
       state() {
-        const on = !!input && !closed;
-        return { enabled: !busy && !closed, on, busy, error,
+        const on = !!(input || appId) && !closed;
+        return { enabled: !busy && !closed, on, busy, error, appId, appSelected,
           title: busy ? "Computerton wird verbunden …" : error ? "Computerton nicht verfügbar – erneut versuchen"
-            : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)" };
+            : appSelected ? (appId ? "Anwendungston ausschalten" : "Anwendungston einschalten") : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)" };
       }
     };
   }
@@ -409,8 +538,8 @@
         if (t) {
           const first = !shared.length, set = t.getSettings();
           let cropped = false;
-          if (first && geometry?.w > 320 && geometry?.h > 240) {
-            try { t = remoteStream(stream, t, geometry); cropped = true; }
+          if (first && window.__tcSound && window.MediaStreamTrackGenerator && window.MediaStreamTrackProcessor) {
+            try { t = remoteStream(stream, t, geometry); cropped = !!geometry; }
             catch { diag("RDP: Videoausschnitt nicht verfügbar"); }
           }
           if (first && window.__tcSound) {
@@ -439,6 +568,7 @@
     const d = e.data;
     if (e.source !== window || !d || d.__tc !== "to-page") return;
     if (d.type === "popout") { isPopout = true; return; }
+    if (d.type === "presenting") { presenting = !!d.on; return; }
     if (d.type === "presenter") { updatePresenter(d.action); return; }
     if (d.type === "share-stop") {             // "Präsentation beenden" in der Freigabeleiste
       for (const t of shared.slice()) { try { t.stop(); t.dispatchEvent(new Event("ended")); } catch {} }
@@ -482,7 +612,7 @@
     const src = this.currentSrc || this.src || "";
     const notification = /notification|notify|new[_-]?message|chat[_-]?message/i.test(src) ||
       (/^blob:/.test(src) && (!this.isConnected || this.duration < 4) && !(this.duration >= 4));
-    if (secondary && notification) return Promise.resolve();
+    if (notification && (secondary || presenting || shared.length)) return Promise.resolve();
     if (!notification || !navigator.locks) return origPlay.call(this);
     return new Promise((res, rej) => navigator.locks.request("tc-sound", { ifAvailable: true }, (lock) => {
       post({ type: "diag", text: "Ton " + src.split("/").pop().slice(0, 50) + (lock ? " gespielt" : " doppelt, übersprungen") });
@@ -549,6 +679,7 @@
     AudioBufferSourceNode.prototype.start = function (...a) {
       const d = this.buffer ? this.buffer.duration : 0;
       if (d > 0 && d < 4 && !this.loop && !window.__tcInCall) {
+        if (presenting || shared.length) return;
         if (secondary && !document.querySelector("#hangup-main-btn,[data-tid=hangup-main-btn]")) return;
         let last = 0;
         try { last = +localStorage.getItem("tc-webaudio") || 0; } catch {}

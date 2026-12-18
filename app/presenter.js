@@ -28,6 +28,7 @@
     const set = (el, key, value) => {
       if (el.style.getPropertyValue(key) !== value) el.style.setProperty(key, value, "important");
     };
+    if (!compact) set(panel, "width", "max-content");
     set(panel, "box-sizing", "border-box");
     set(panel, "height", height + "px");
     set(panel, "min-height", height + "px");
@@ -51,6 +52,54 @@
       const icon = grip.querySelector("svg");
       if (icon) { set(icon, "width", "22px"); set(icon, "height", "22px"); }
     }
+  }
+  // Inline tools stay inside the protected strip on a remote display.
+  if (!compact && !panel.querySelector("[data-tc-tools]")) {
+    const group = document.createElement("div");
+    group.dataset.tcTools = "";
+    group.style.cssText = "display:flex;align-items:center;gap:2px;margin:0 4px;flex:none";
+    for (const [action, label, icon] of [
+      ["switch", "Wechseln", "M3 4h18v13H3z M9 21h6M12 17v4M7 10h10l-3-3M17 11H7l3 3"],
+      ["preview", "Vorschau", "M2 12Q12 -3 22 12Q12 27 2 12ZM9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"],
+      ["audio", "Tonquelle", "M4 10v4M8 5v14M12 2v20M16 7v10M20 9v6"]
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.tcTool = action;
+      b.title = action === "audio" ? "Ton einer Anwendung oder gesamten Computerton teilen" :
+        action === "preview" ? "Live-Vorschau ein- oder ausblenden" : "Fenster oder Bildschirm wechseln";
+      b.setAttribute("aria-label", b.title);
+      b.style.cssText = "cursor:pointer;display:grid;place-items:center;align-content:center;gap:3px;border:0;border-radius:6px;padding:0 6px;min-width:60px;height:54px;color:inherit;background:transparent;font:12px/16px system-ui";
+      b.onmouseenter = () => b.style.background = "rgba(128,128,128,.18)";
+      b.onmouseleave = () => b.style.background = "transparent";
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
+      for (const [key,value] of Object.entries({ viewBox:"0 0 24 24", width:22, height:22,
+          fill:"none", stroke:"currentColor", "stroke-width":1.5, "stroke-linecap":"round", "stroke-linejoin":"round" }))
+        svg.setAttribute(key, value);
+      path.setAttribute("d", icon);
+      svg.appendChild(path);
+      const text = document.createElement("span");
+      text.textContent = label;
+      b.append(svg, text);
+      if (action === "preview") {
+        const image = document.createElement("img");
+        image.style.cssText = "display:none;width:96px;height:52px;object-fit:contain;background:#111;border-radius:4px";
+        image.alt = "Gesendetes Bild";
+        b.appendChild(image);
+        window.__tcPreview = url => {
+          if (url) image.src = url;
+          else image.removeAttribute("src");
+          image.style.display = url ? "block" : "none";
+          svg.style.display = text.style.display = url ? "none" : "block";
+          b.setAttribute("aria-pressed", String(!!url));
+          if (local) window.dispatchEvent(new Event("resize"));
+        };
+      }
+      group.appendChild(b);
+    }
+    if (local) panel.insertBefore(group, document.getElementById("stop"));
+    else panel.appendChild(group);
   }
   if (!window.__tcGripInstalled) {
     window.__tcGripInstalled = true;

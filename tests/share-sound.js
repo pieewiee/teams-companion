@@ -29,10 +29,12 @@ app.whenReady().then(async () => {
     const box = document.querySelector("input"), btn = document.querySelector("button");
     window.calls = [];
     MediaDevices.prototype.getDisplayMedia = async function(opts) {
-      if (opts.audio.autoGainControl !== false) throw new Error("Systempegel ungeschützt");
+      if (opts.audio && opts.audio.autoGainControl !== false) throw new Error("Systempegel ungeschützt");
       if (window.fail) throw new Error("Audioquelle getrennt");
-      const stream = document.createElement('canvas').captureStream();
-      if (window.include) stream.addTrack(makeTrack());
+      const canvas = document.createElement('canvas');
+      const stream = canvas.captureStream();
+      canvas.getContext("2d").fillRect(0, 0, 100, 100);
+      if (opts.audio && window.include) stream.addTrack(makeTrack());
       calls.push({video:stream.getVideoTracks()[0], audio:stream.getAudioTracks()[0]});
       if (window.defer) await new Promise(resolve => window.finish = resolve);
       return stream;
@@ -43,7 +45,7 @@ app.whenReady().then(async () => {
   await run(`
     const capture = () => navigator.mediaDevices.getDisplayMedia({video:true, audio:{autoGainControl:true}});
     window.include = false;
-    capture().then(stream => { window.share = stream; window.copy = share.clone(); })
+    capture().then(stream => { window.share = stream; window.originalVideo = stream.getVideoTracks()[0]; window.copy = share.clone(); })
   `);
   // Vor dem ersten Klick gibt es eine stabile Ausgangsspur, aber keine Aufnahme.
   assert.equal(await run('!calls[0].audio && share.getAudioTracks().length === 1'), true);
@@ -52,7 +54,7 @@ app.whenReady().then(async () => {
   const check = async on => {
     assert.equal(await run('btn.getAttribute("aria-pressed")'), String(on));
     assert.equal(await run('btn.querySelector("span").textContent'), on ? "On" : "Off");
-    assert.equal(await run('calls[0].video === share.getVideoTracks()[0] && calls[0].video.readyState === "live"'), true);
+    assert.equal(await run('originalVideo === share.getVideoTracks()[0] && originalVideo.readyState === "live" && calls[0].video.readyState === "live"'), true);
     assert.deepEqual(await run('[share, copy].map(s => s.getAudioTracks()[0].readyState).concat(mic.enabled, drivers)'),
       ["live", "live", false, 0]);
   };
@@ -78,6 +80,21 @@ app.whenReady().then(async () => {
   await run('window.__tcSound.toggle()');
   await run('second.getVideoTracks()[0].stop()');
   assert.equal(await run('calls[4].audio.readyState'), "ended");
+  await run('window.include = false; capture().then(s => { window.third = s; window.track = s.getVideoTracks()[0]; })');
+  assert.equal(await run('window.__tcSound.application(42)'), true);
+  assert.equal(await run('btn.title'), "Anwendungston ausschalten");
+  assert.equal(await run('window.fail = true; window.__tcPresentation.switchSource()'), false);
+  assert.equal(await run('calls[5].video.readyState'), "live");
+  assert.equal(await run('window.fail = false; window.__tcPresentation.switchSource().then(Boolean)'), true);
+  assert.deepEqual(await run('[track === third.getVideoTracks()[0], calls[5].video.readyState, calls[6].video.readyState]'),
+    [true, "ended", "live"]);
+  assert.equal(await run('window.__tcPresentation.preview().startsWith("data:image/jpeg;base64,")'), true);
+  assert.equal(await run('btn.title'), "Anwendungston ausschalten");
+  await run('window.__tcSound.toggle()');
+  assert.equal(await run('btn.title'), "Anwendungston einschalten");
+  await run('track.stop()');
+  assert.equal(await run('calls[6].video.readyState'), "ended");
+  assert.equal(await run('!!window.__tcPresentation'), false);
   console.log("OK – Freigabeton, Kopien, Mikrofon, Treiberdialog und Freigabe ohne Ton");
   w.destroy();
 }).catch(e => { console.error(e); process.exitCode = 1; }).finally(() => {

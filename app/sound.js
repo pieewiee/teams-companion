@@ -13,7 +13,7 @@
     const on = !!state?.on;
     const hint = state?.busy ? "Computerton wird verbunden …" : state?.error ? "Computerton nicht verfügbar – erneut versuchen"
       : !state?.enabled ? "Computerton ist nicht verfügbar"
-      : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)";
+      : state?.appSelected ? (state.appId ? "Anwendungston ausschalten" : "Anwendungston einschalten") : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)";
     for (const b of document.querySelectorAll(button)) {
       if (!state && !toolbar) continue;
       set(b, "data-tc-sound", state?.enabled ? "ready" : "waiting");

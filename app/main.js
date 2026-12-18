@@ -2,7 +2,7 @@
 // Identity-Broker (Gerätenachweis), Bildschirmfreigabe. Die Teams-Skripte aus ../extension laufen per
 // preload.js in jeder Teams-Seite; die Benachrichtigungskarten zeigt toast.html.
 const { app, BrowserWindow, Tray, Menu, Notification, webContents, ipcMain, shell, session, desktopCapturer, globalShortcut, clipboard, ClipboardItem } = require("electron");
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const fs = require("fs"), path = require("path");
 
 const { titleText, localTitle, linkFormats } = require("./link-title");
@@ -96,6 +96,7 @@ const fit = (w, width, height) => { w.setMinimumSize(1, 1); w.setSize(width, hei
 let toastWin = null, toastLoaded = null;
 const notifWc = {};
 function toastSend(m) {
+  if (shareFrame) return Promise.resolve();
   if (!toastWin) {
     toastWin = new BrowserWindow({ width: TOAST_W, height: 150, show: false, frame: false, transparent: true,
       resizable: false, skipTaskbar: true, icon: ICON,
@@ -198,15 +199,141 @@ const shareKey = () => encodeURIComponent(sharePick ? sharePick.name || "win:" +
 const sameFrame = (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId;
 // Ein echter Klick in der Leiste autorisiert genau eine Audioanforderung
 // aus dem bereits freigebenden Frame. Keine Freigabe über Seitentitel oder postMessage.
+let inhibit = null, audioCapture = null, nextAppId = 0, selectedStream = null;
+let changing = null, previewTimer = null, previewOwner = null, devices;
+const { audioPreferences, applications, capture } = require("./audio");
+function privacy(on) {
+  if (mainWin && !mainWin.isDestroyed())
+    mainWin.webContents.send("tc", { type: "presenting", on });
+  if (!on) {
+    inhibit?.stdin.end();
+    inhibit = null;
+    return;
+  }
+  if (toastWin && !toastWin.isDestroyed()) { toastWin.destroy(); toastWin = null; }
+  if (inhibit) return;
+  const child = inhibit = spawn(path.join(ROOT, "bin/teams-presentation"), [], { stdio: ["pipe", "ignore", "ignore"] });
+  child.stdin.on("error", () => {});
+  child.on("error", () => {});
+  child.on("close", () => { if (inhibit === child) { inhibit = null; log("Plasma: Benachrichtigungssperre nicht verfügbar"); } });
+}
+
+function stopAppAudio() {
+  audioCapture?.stop();
+  audioCapture = null;
+}
+async function chooseAudio(stream, frame) {
+  if (frame !== shareFrame || frame.isDestroyed() || audioRequest) return;
+  if (stream && !(await applications()).some(a => a.id === stream.id && a.label === stream.label)) {
+    if (frame === shareFrame) await audioMenu(frame, ownerBar());
+    return;
+  }
+  if (frame !== shareFrame || frame.isDestroyed()) return;
+  selectedStream = stream;
+  stopAppAudio();
+  const id = stream ? ++nextAppId : null;
+  const ok = await frame.executeJavaScript("window.__tcSound.application(" + JSON.stringify(id) + ")", true);
+  if (!ok || frame !== shareFrame) return;
+  if (!stream) {
+    // Switching from app audio to system audio is an explicit user choice.
+    return toggleShareAudio(true);
+  }
+  const stop = capture(stream.id, bytes => {
+    if (frame === shareFrame && !frame.isDestroyed() && audioCapture?.id === id)
+      frame.send("tc-pcm", id, bytes);
+  }, () => {
+    if (audioCapture?.id !== id) return;
+    audioCapture = null;
+    if (frame === shareFrame && !frame.isDestroyed())
+      frame.executeJavaScript("window.__tcSound.application(null)").catch(() => {});
+  });
+  audioCapture = { id, stop, stream: stream.id };
+}
+function ownerBar() { return teamsBar?.readyForShare ? teamsBar : presenterBar; }
+async function audioMenu(frame, owner) {
+  const sources = await applications();
+  if (frame !== shareFrame || !owner || owner.isDestroyed()) return;
+  const option = (label, stream) => ({
+    label: label.replace(/&/g, "&&"), type: "checkbox",
+    checked: stream ? audioCapture?.stream === stream.id : !!presenterState?.sound?.on && !audioCapture,
+    click: () => chooseAudio(stream, frame).catch(() => log("Tonquelle nicht verfügbar"))
+  });
+  const items = [{ label: "Ton jetzt teilen", enabled: false }, option("Gesamter Computerton", null),
+    { type: "separator" }, ...sources.map(s => option(s.label, s))];
+  if (!sources.length) items.push({ label: "Keine andere App spielt Ton ab", enabled: false });
+  await frame.executeJavaScript("window.__tcPresentation?.hold(true)");
+  const resume = () => {
+    if (!frame.isDestroyed()) frame.executeJavaScript("window.__tcPresentation?.hold(false)").catch(() => {});
+  };
+  if (frame !== shareFrame || owner.isDestroyed()) return resume();
+  try { Menu.buildFromTemplate(items).popup({ window: owner, callback: resume }); }
+  catch { resume(); }
+}
+
+function stopPreview() {
+  clearInterval(previewTimer);
+  previewTimer = null;
+  if (previewOwner && !previewOwner.isDestroyed())
+    previewOwner.webContents.executeJavaScript("window.__tcPreview?.(null)").catch(() => {});
+  previewOwner = null;
+}
+function preview(frame, owner) {
+  if (previewTimer) {
+    stopPreview();
+    return;
+  }
+  let busy = false;
+  const tick = async () => {
+    if (frame !== shareFrame || frame.isDestroyed() || owner.isDestroyed()) return stopPreview();
+    if (busy) return;
+    busy = true;
+    try {
+      const url = await frame.executeJavaScript("window.__tcPresentation?.preview()");
+      if (previewTimer === timer && typeof url === "string" && url.startsWith("data:image/jpeg;base64,") && url.length < 400000)
+        await owner.webContents.executeJavaScript("window.__tcPreview?.(" + JSON.stringify(url) + ")");
+    } catch {} finally { busy = false; }
+  };
+  previewOwner = owner;
+  const timer = previewTimer = setInterval(tick, 400);
+  tick();
+}
+async function switchSource(frame) {
+  if (changing || audioRequest || pickDone) return;
+  const job = changing = { frame, pick: null };
+  try {
+    const result = await frame.executeJavaScript("window.__tcPresentation?.switchSource()", true);
+    if (!result || changing !== job || frame !== shareFrame) return;
+    sharePick = job.pick;
+    await shareStart(frame, "", (result.width | 0) + "x" + (result.height | 0), result.cropped, true);
+  } finally {
+    if (changing === job) {
+      changing = null;
+      shareSvc("Select", "").catch(() => {});
+    }
+  }
+}
+ipcMain.on("tc-share-tool", (e, action) => {
+  const owner = BrowserWindow.fromWebContents(e.sender);
+  const frame = shareFrame;
+  if (!owner || !frame || frame.isDestroyed() || changing ||
+      !(owner === presenterBar || (owner === teamsBar && owner.readyForShare))) return;
+  if (action === "switch") switchSource(frame).catch(() => log("Quelle konnte nicht gewechselt werden"));
+  if (action === "preview") preview(frame, owner);
+  if (action === "audio") audioMenu(frame, owner).catch(() => log("Tonquellen nicht verfügbar"));
+});
+
 let audioRequest = null;
 ipcMain.on("tc-sound-click", e => {
   const panel = teamsBar && !teamsBar.isDestroyed() && teamsBar.readyForShare && e.sender === teamsBar.webContents;
   if (panel || sameFrame(shareFrame, e.senderFrame)) toggleShareAudio();
 });
-async function toggleShareAudio() {
+async function toggleShareAudio(forceSystem = false) {
   const frame = shareFrame, sound = presenterState?.sound;
-  if (!frame || frame.isDestroyed() || !sound?.enabled || audioRequest) return;
-  const request = audioRequest = { frame, allow: !sound.on, expires: Date.now() + 2000 };
+  if (!frame || frame.isDestroyed() || (!sound?.enabled && !forceSystem) || audioRequest || changing) return;
+  if (!forceSystem && !sound.on && selectedStream) {
+    return chooseAudio(selectedStream, frame).catch(() => log("Tonquelle nicht verfügbar"));
+  }
+  const request = audioRequest = { frame, allow: forceSystem || !sound.on, expires: Date.now() + 2000 };
   try {
     await frame.executeJavaScript("window.__tcSound?.toggle?.()", true);
   } catch { log("Computerton konnte nicht umgeschaltet werden"); }
@@ -251,15 +378,26 @@ async function sharedOutput() {
   if (r.name === null) log("Freigabe: Ziel nicht erkannt. Streams:", r.seen || "keine");
   return r.name || "";
 }
-function shareEnd() {
+function shareEnd(rebuild = false) {
+  stopPreview();
+  if (!rebuild) {
+    if (changing && pickDone) pickDone("");
+    changing = null;
+    selectedStream = null;
+    stopAppAudio();
+    privacy(false);
+  }
   audioRequest = null;
   for (const w of shareWins) if (!w.isDestroyed()) w.destroy();
   shareWins = []; shareFrame = null; presenterBar = null; presenterState = null;
   remoteOverlay = false; showFallback = null;
   if (teamsBar && !teamsBar.isDestroyed()) { teamsBar.readyForShare = false; teamsBar.hide(); }
 }
-async function shareStart(frame, forced, size, cropped = false) {
-  shareEnd(); shareFrame = frame;
+async function shareStart(frame, forced, size, cropped = false, rebuild = false) {
+  const state = presenterState;
+  shareEnd(rebuild); shareFrame = frame;
+  if (rebuild) presenterState = state;
+  if (frame) privacy(true);
   const current = shareWins;
   // Einzelfenster enthalten keine fremden Oberflächen. Auf dem RDP-Bildschirm erst
   // nach Bestätigung des zugeschnittenen Streams die lokale Leiste freigeben.
@@ -351,13 +489,13 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
         if (!shareFrame || teamsBar !== w || busy || wc !== webContents.fromFrame(shareFrame)) return;
         busy = true;
         const sound = presenterState?.sound;
-        const audio = { enabled: !!sound?.enabled, on: !!sound?.on, busy: !!sound?.busy, error: !!sound?.error };
+        const audio = { enabled: !!sound?.enabled, on: !!sound?.on, busy: !!sound?.busy, error: !!sound?.error, appId: !!sound?.appId, appSelected: !!sound?.appSelected };
         const sync = "window.__tcSound.sync(" + JSON.stringify(audio) + ", true);";
         const m = await w.webContents.executeJavaScript(SOUND_JS + sync + BAR_FIT_JS).catch(() => null);
         busy = false;
         if (!m || w.isDestroyed() || teamsBar !== w || !shareFrame) return;
         const size = m.compact ? [Math.min(620, Math.max(320, m.width + 20)), 50]
-                               : [Math.min(1100, Math.max(920, m.width + 20)), 68];
+                               : [Math.min(1280, Math.max(920, m.width + 20)), 68];
         if (size.join() !== last) { last = size.join(); fit(w, size[0], size[1]); }
         if (!w.readyForShare) {
           w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0${remoteOverlay ? " rdp" : ""}`);
@@ -419,7 +557,17 @@ function createWindow(opts, url) {
     const hex = "#" + c.map((x) => x.toString(16).padStart(2, "0")).join("");
     w.setTitleBarOverlay({ color: hex, symbolColor: c[0] + c[1] + c[2] > 380 ? "#242424" : "#ffffff", height: BAR });
   }, () => {});
-  w.webContents.on("did-finish-load", () => setTimeout(tint, 4000));
+  const cleanShare = () => {
+    if (shareFrame && (shareFrame.isDestroyed() || webContents.fromFrame(shareFrame) === w.webContents)) shareEnd();
+  };
+  w.webContents.on("render-process-gone", cleanShare);
+  w.webContents.on("did-start-navigation", (_e, _url, inPlace, main) => {
+    if (typeof _url === "object" ? _url?.isMainFrame && !_url.isSameDocument : main && !inPlace) cleanShare();
+  });
+  w.webContents.on("did-finish-load", () => {
+    if (w === mainWin && shareFrame) w.webContents.send("tc", { type: "presenting", on: true });
+    setTimeout(tint, 4000);
+  });
   w.on("page-title-updated", () => setTimeout(tint, 500));
   const id = w.webContents.id;
   w.on("closed", () => {
@@ -528,13 +676,14 @@ ipcMain.handle("tc", async (e, msg) => {
       popout(msg);
       return { ok: true };
     case "notif-notify":
-      if (wc !== mainWin.webContents) return { ok: true };     // jedes Teams-Fenster meldet dasselbe: nur das Hauptfenster zeigt Karten
+      if (shareFrame || wc !== mainWin.webContents) return { ok: true };     // jedes Teams-Fenster meldet dasselbe: nur das Hauptfenster zeigt Karten
       return (async () => {
         const title = String(msg.title || "").slice(0, 200), body = String(msg.body || "").slice(0, 500);
         const kind = kindOf(title, body);
         if (kind === "chat" && await dnd()) return { ok: true };
-        notifWc[msg.id] = { wc, frame: e.senderFrame };
         const theme = await themeOf(wc);
+        if (shareFrame) return { ok: true };
+        notifWc[msg.id] = { wc, frame: e.senderFrame };
         await toastSend({ type: "show", id: msg.id, title, body, kind, theme,
                           icon: /^[A-Za-z0-9+/=]+$/.test(msg.icon || "") ? msg.icon : "" });
         if (!mainWin.isFocused()) mainWin.flashFrame(true);      // Taskleiste blinkt wie im Original
@@ -556,6 +705,7 @@ ipcMain.handle("tc", async (e, msg) => {
     case "notif-presenter":
       if (sameFrame(shareFrame, e.senderFrame) && msg.state) {
         presenterState = msg.state;
+        if (audioCapture && msg.state.sound?.appId !== audioCapture.id && !msg.state.sound?.on) stopAppAudio();
         if (presenterBar && !presenterBar.isDestroyed())
           presenterBar.webContents.send("toast", { type: "presenter", state: presenterState });
       }
@@ -563,7 +713,7 @@ ipcMain.handle("tc", async (e, msg) => {
     case "notif-share":
       if (msg.on) {
         shareStart(e.senderFrame, "", `${msg.width | 0}x${msg.height | 0}`, msg.cropped === true);
-        setTimeout(() => shareSvc("Select", "").catch(() => {}), 3000);     // Auswahl im Dienst nicht länger gelten lassen
+        setTimeout(() => { if (!changing) shareSvc("Select", "").catch(() => {}); }, 3000);     // Auswahl im Dienst nicht länger gelten lassen
       }
       else if (sameFrame(shareFrame, e.senderFrame)) { shareEnd(); refill(); log("Freigabe beendet"); }
       return;
@@ -617,12 +767,14 @@ else app.whenReady().then(() => {
       }
       // audioRequested gibt nur an, ob Chromium eine Tonspur liefern kann.
       // Ohne die Bestätigung in unserer Auswahl bleibt der Computerton aus.
-      const includeSound = req.audioRequested && await req.frame.executeJavaScript(
+      const job = changing && sameFrame(changing.frame, req.frame) ? changing : null;
+      const includeSound = !job && req.audioRequested && await req.frame.executeJavaScript(
         "window.__tcSound?.takePreference() === true").catch(() => false);
-      const pick = await pickSource(webContents.fromFrame(req.frame), req.audioRequested, includeSound);
-      if (pick === null) return cb({});                                  // in der eigenen Auswahl abgebrochen
+      const pick = await pickSource(webContents.fromFrame(req.frame), !job && req.audioRequested, includeSound);
+      if (pick === null || (job && job !== changing)) return cb({});                                  // in der eigenen Auswahl abgebrochen
       if (pick === undefined && TEST) return cb({ video: req.frame });   // Prüfung: die eigene Seite als Quelle
-      sharePick = pick || null;
+      if (job) job.pick = pick || null;
+      else sharePick = pick || null;
       if (pick) await shareSvc("Select", pick.id);                       // gilt im Dienst 20 s: für Vorschau- und Aufnahme-Sitzung
       else preNodes = new Set(castNodes(await pwDump()).map((o) => o.id));   // Plasma-Dialog: Ziel später aus den Streams lesen
       const src = await desktopCapturer.getSources({ types: ["screen", "window"] });
@@ -632,7 +784,7 @@ else app.whenReady().then(() => {
       cb(pick?.audio ? { video: src[0], audio: "loopback" } : { video: src[0] });
     } catch (e) {
       log("Freigabe:", String(e && e.message || e).slice(0, 200));
-      sharePick = null;
+      if (!shareFrame) sharePick = null;
       try { cb({}); } catch {}                                           // abgebrochen oder gescheitert: Anfrage ablehnen
     }
   });
@@ -642,7 +794,7 @@ else app.whenReady().then(() => {
       .finally(() => cb({ requestHeaders: d.requestHeaders }));
   });
 
-  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "Teams", submenu: [
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: "editMenu" }, { label: "Teams", submenu: [
     { role: "reload" }, { role: "forceReload" }, { role: "toggleDevTools" }, { type: "separator" },
     { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" },
     { label: "Quit", accelerator: "Ctrl+Q", click: () => { quitting = true; app.quit(); } } ] }]));
@@ -668,14 +820,24 @@ else app.whenReady().then(() => {
 
   if (!TEST) tray = new Tray(ICON);
   if (tray) tray.setToolTip("Microsoft Teams");
-  if (tray) tray.setContextMenu(Menu.buildFromTemplate([
+  function trayMenu() {
+    if (!tray || tray.isDestroyed()) return;
+    tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Open Teams", click: () => show(mainWin) },
     { label: "Hide", click: () => mainWin.hide() },
+    { type: "separator" },
+    devices.menu("playback"), devices.menu("record"),
     { type: "separator" },
     { label: "Reload", click: () => mainWin.webContents.reload() },
     { label: "Quit", click: () => { quitting = true; app.quit(); } },
   ]));
-  if (tray) tray.on("click", toggle);
+  }
+  if (tray) {
+    devices = audioPreferences(path.join(app.getPath("userData"), "audio-devices.json"), trayMenu);
+    trayMenu();
+    tray.on("click", toggle);
+  }
+  app.on("before-quit", () => { devices?.close(); stopAppAudio(); privacy(false); });
 
   // Meta+Shift+T: anzeigen/verstecken. Meta+Shift+M: Mikrofon stumm/an – Strg+Umschalt+M geht direkt an das
   // Gesprächsfenster, ohne es nach vorn zu holen.

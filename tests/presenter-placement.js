@@ -37,6 +37,22 @@ for (const remote of [true, false]) {
   workspace.cursorPos = { x: -1800, y: -900 };
   workspace.cursorPosChanged.emit();
   assert.equal(w.frameGeometry.x, 0);
+  const win = { internalId: "test", output: screen, frameGeometryChanged: signal(),
+    frameGeometry: { x: 10, y: 80, width: 900, height: 500 } };
+  workspace.windowList = () => [win];
+  const handlers = w.captionChanged.count();
+  for (let i = 0; i < 3; i++) {
+    w.caption = "Teams-Freigabeleiste win%3Atest - 0x0" + (remote ? " rdp" : "");
+    w.captionChanged.emit();
+    assert.equal(workspace.cursorPosChanged.count(), 0);
+    assert.equal(win.frameGeometryChanged.count(), 1);
+    w.caption = title;
+    w.captionChanged.emit();
+    assert.equal(win.frameGeometryChanged.count(), 0);
+    assert.equal(w.frameGeometryChanged.count(), 1);
+    assert.equal(w.captionChanged.count(), handlers);
+    assert.equal(w.frameGeometry.y, 8);
+  }
   workspace.windowRemoved.emit(w);
   assert.equal(workspace.cursorPosChanged.count(), 0);
 }

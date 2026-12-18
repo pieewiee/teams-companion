@@ -170,52 +170,69 @@
     return svg;
   }
 
-  // Nur einzelne Links im Nachrichteneditor. Strg+Umschalt+V, Suchfelder,
-  // formatierte Absätze, Anhänge und synthetische Antworten bleiben unverändert.
-  let plainPaste = false;
+  // Never cancel the native paste. A title lookup is optional and may complete
+  // after Teams has changed editors or the user has typed the next character.
+  let plainPaste = false, pasteSequence = 0;
   document.addEventListener("keydown", e => {
     plainPaste = (e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyV";
   }, true);
   document.addEventListener("keyup", () => { plainPaste = false; }, true);
+  window.addEventListener("blur", () => { plainPaste = false; pasteSequence++; });
   document.addEventListener("paste", e => {
-    const data = e.clipboardData, target = e.target;
-    if (!e.isTrusted || plainPaste || !target.isContentEditable || !data || data.files.length) return;
-    const url = data.getData("text/plain").trim();
+    if (!e.isTrusted) return;
+    const seq = ++pasteSequence;
+    const data = e.clipboardData, editor = e.target.closest?.('[contenteditable="true"],[contenteditable=""]');
+    if (!editor || plainPaste || !data || data.files.length || !editor.isContentEditable) return;
+    const url = data.getData("text/plain");
     if (!/^https?:\/\/\S+$/i.test(url) || url.length > 8192 || !URL.canParse(url)) return;
     const html = data.getData("text/html");
     let title;
     if (html) {
-      // Das Template bleibt vom Dokument getrennt. Bestehende Linktexte behalten.
       const template = document.createElement("template");
       template.innerHTML = html;
-      const fragment = template.content;
-      const links = fragment.querySelectorAll("a[href]");
-      if (links.length > 1 || fragment.querySelector("img,table,pre,code")) return;
-      if (links.length) {
-        const a = links[0], text = a.textContent.trim();
-        if (a.href !== new URL(url).href || fragment.textContent.trim() !== text) return;
-        if (text && text !== url && !/^https?:\/\//i.test(text)) return;
-        title = a.title.trim();
-      }
+      const fragment = template.content, links = fragment.querySelectorAll("a[href]");
+      if (links.length > 1 || fragment.querySelector("img,table,pre,code") || fragment.textContent.trim() !== url) return;
+      if (links.length && links[0].href !== new URL(url).href) return;
+      title = links[0]?.title.trim();
     }
     const [address, label] = data.getData("text/x-moz-url").split(/\r?\n/);
     if (!title && address === url) title = label?.trim();
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    function insert(name) {
-      if (!target.isConnected || !target.contains(document.activeElement)) return;
-      const dt = new DataTransfer();
-      const a = document.createElement("a");
-      a.href = url;
-      a.textContent = name || url;
-      if (name) dt.setData("text/html", a.outerHTML);
-      dt.setData("text/plain", a.textContent);
-      const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
-      if (target.dispatchEvent(ev)) document.execCommand(name ? "insertHTML" : "insertText", false,
-        name ? a.outerHTML : url);
+    const selection = document.getSelection();
+    if (!selection?.rangeCount || !editor.contains(selection.anchorNode)) return;
+    const before = selection.getRangeAt(0).cloneRange();
+    before.selectNodeContents(editor);
+    const after = before.cloneRange(), current = selection.getRangeAt(0);
+    before.setEnd(current.startContainer, current.startOffset);
+    after.setStart(current.endContainer, current.endOffset);
+    const prefix = before.toString(), expected = prefix + url + after.toString();
+    function enrich(name) {
+      if (!name || name === url || name.length > 512 || seq !== pasteSequence ||
+          !editor.isConnected || !editor.contains(document.activeElement) ||
+          editor.textContent !== expected || !selection.isCollapsed || !editor.contains(selection.focusNode)) return;
+      const caret = document.createRange();
+      caret.selectNodeContents(editor);
+      caret.setEnd(selection.focusNode, selection.focusOffset);
+      if (caret.toString() !== prefix + url) return;
+      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+      let offset = prefix.length;
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (offset >= node.length) { offset -= node.length; continue; }
+        if (node.data.slice(offset, offset + url.length) !== url) return;
+        const range = document.createRange();
+        range.setStart(node, offset);
+        range.setEnd(node, offset + url.length);
+        const link = document.createElement("a");
+        link.href = url;
+        link.textContent = name;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        if (!document.execCommand("insertHTML", false, link.outerHTML)) selection.collapseToEnd();
+        return;
+      }
     }
-    if (title && title !== url) insert(title);
-    else chrome.runtime.sendMessage({ type: "title-for-url", url }, r => insert(r?.title?.trim()));
+    if (title) setTimeout(() => enrich(title), 0);
+    else chrome.runtime.sendMessage({ type: "title-for-url", url }, r => enrich(r?.title?.trim()));
   }, true);
 
   // --- Brücke Seite <-> Erweiterung für Benachrichtigungen (hook.js)
@@ -253,6 +270,7 @@
     if (m.type === "notif-action")
       window.postMessage({ __tc: "to-page", type: "action", id: m.id, action: m.action, text: m.text || "" }, location.origin);
     if (m.type === "presenter") window.postMessage({ __tc: "to-page", type: "presenter", action: m.action }, location.origin);
+    if (m.type === "presenting") window.postMessage({ __tc: "to-page", type: "presenting", on: !!m.on }, location.origin);
     if (m.type === "share-stop") window.postMessage({ __tc: "to-page", type: "share-stop" }, location.origin);
   });
 

@@ -1,0 +1,19 @@
+#!/usr/bin/python3
+"""Own one KDE notification inhibition until the parent closes the pipe."""
+import sys
+from gi.repository import Gio, GLib
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+name = "org.freedesktop.Notifications"
+def call(method, params):
+    return bus.call_sync(name, "/org/freedesktop/Notifications", name, method, params,
+                         None, Gio.DBusCallFlags.NONE, 3000, None)
+
+try:
+    cookie, = call("Inhibit", GLib.Variant("(ssa{sv})", ("teams-app", "Bildschirmfreigabe", {}))).unpack()
+    try:
+        sys.stdin.buffer.read()
+    finally:
+        call("UnInhibit", GLib.Variant("(u)", (cookie,)))
+except GLib.Error:
+    sys.exit(1)
