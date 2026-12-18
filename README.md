@@ -5,7 +5,7 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 ## Features
 
 - Move from a chat message to its reactions and actions with a short grace period for small slips near the toolbar.
-- Open chats and calls in separate windows. Call windows close when you hang up.
+- Start or join calls in a separate window from a chat, a popped-out chat, the calendar or a Teams link. The pre-join screen stays open for you to confirm your settings. Dedicated call windows close after you hang up.
 - Share a screen or window with a red border and a draggable presenter toolbar. Turn computer audio on or off at any point without restarting the share.
 - Reply to messages and handle incoming calls from desktop notifications. Cards show initials until the profile picture from Teams is ready. Extra windows suppress duplicate notification sounds.
 - Copy a selected URL with Ctrl + C or use **Link kopieren** to copy a clickable page title. **Linkadresse kopieren** copies just the address.
@@ -63,13 +63,15 @@ When you share a full screen over KRdp with the toolbar enabled, the client crop
 
 The built-in picker uses the KDE desktop portal. If the integration is unavailable, the system picker handles source selection.
 
-## Call audio
+## Call windows and audio
+
+For incoming calls and meeting cards that Teams handles directly, the client leaves the connection in place and shows a preloaded chat window alongside it when available. The chat stays open if you used it during the call. Otherwise it returns to the background. The client avoids loading a fresh Teams session during a call because that can interfere with the microphone.
 
 Right-click the Teams tray icon to choose **Lautsprecher** (speaker) and **Mikrofon** (microphone). The client remembers the PipeWire device names and moves Teams streams back when those devices reconnect. Choose **Systemstandard** to follow the desktop default again. These choices leave the system defaults and screen-share audio capture alone.
 
 ## Local tests
 
-The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for message hover, notification, clipboard and device tests. It also needs `kwin_wayland`, `dbus-run-session`, WirePlumber and `pacat`.
+The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for message hover, notifications, call window visibility and focus, clipboard and device tests. It also needs `kwin_wayland`, `dbus-run-session`, WirePlumber and `pacat`.
 
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"

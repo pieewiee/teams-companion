@@ -106,12 +106,17 @@
   async function pressButton(n, patterns) {
     const keys = [n.title, n.body].map(norm).filter((k) => k.length >= 4);
     for (let i = 0; i < 24; i++) {
+      // Der Klick auf die Meldung kann die Vorschau bereits geöffnet haben.
+      // Mikrofon und Kamera bestätigt der Benutzer dort selbst.
+      if (patterns === JOIN && document.querySelector('[data-tid*="prejoin"],[data-tid="calling-pre-join-screen"],#hangup-main-btn')?.checkVisibility()) return true;
       const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
       for (const re of patterns) for (const b of btns) {
         const label = [b.getAttribute("aria-label"), b.title, b.textContent].join(" ");
         if (!re.test(label) || b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+        if (patterns === JOIN && (/prejoin/i.test(b.dataset.tid || "") || /\b(join (a )?team|team beitreten)\b/i.test(label))) continue;
         let a = b, ok = false;
-        for (let k = 0; k < 12 && a && !ok; k++, a = a.parentElement) ok = keys.some((x) => norm(a.textContent).includes(x));
+        for (let k = 0; k < 12 && a && a !== document.body && !ok; k++, a = a.parentElement)
+          ok = keys.some((x) => norm(a.textContent).includes(x));
         if (ok) { b.click(); return true; }
       }
       await sleep(250);
@@ -122,20 +127,6 @@
   const VIDEO = [/(accept|annehmen).*video|video.*(accept|annehmen)/i];
   const DECLINE = [/\b(decline|ablehnen)\b/i];
   const JOIN = [/^\s*(join|beitreten|teilnehmen)\b/i, /\b(join|beitreten|teilnehmen)\b/i];
-
-  // Besprechungen wie im Desktop-Client im eigenen Fenster: der Kalender (Outlook-iframe) bittet Teams per
-  // teams-js "meeting.joinMeeting" um den Beitritt. Im Hauptfenster abfangen und als Pop-out öffnen.
-  let isPopout = false;
-  window.addEventListener("message", (e) => {
-    let d = e.data;
-    if (isPopout || !d) return;
-    if (typeof d === "string") { if (!d.includes("meeting.joinMeeting")) return; try { d = JSON.parse(d); } catch { return; } }
-    if (d.func !== "meeting.joinMeeting") return;
-    const url = d.args && d.args[0] && d.args[0].joinWebUrl;
-    if (!/^https:\/\/teams\.microsoft\.com\/l\/meetup-join\/.+context=/.test(url || "")) return;
-    e.stopImmediatePropagation();
-    post({ type: "meeting", url });
-  }, true);
 
   // --- Teams' eigene Zusatzfenster (Anrufmonitor). Die Web-App zeichnet sie selbst in ein Fenster, das sie über
   // Document Picture-in-Picture anfordert. Electron kennt die Schnittstelle, zeigt aber kein Fenster; darum
@@ -576,7 +567,6 @@
   window.addEventListener("message", (e) => {
     const d = e.data;
     if (e.source !== window || !d || d.__tc !== "to-page") return;
-    if (d.type === "popout") { isPopout = true; return; }
     if (d.type === "presenting") { presenting = !!d.on; return; }
     if (d.type === "presenter") { updatePresenter(d.action); return; }
     if (d.type === "share-stop") {             // "Präsentation beenden" in der Freigabeleiste

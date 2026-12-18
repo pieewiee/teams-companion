@@ -6,6 +6,7 @@ const { execFile, spawn } = require("child_process");
 const fs = require("fs"), path = require("path");
 
 const { titleText, localTitle, linkFormats, publicTitle } = require("./link-title");
+const { teamsWebLink, teamsCallLink } = require("../extension/call-links");
 const browserTitle = url => localTitle(url, app.getPath("home"), app.getPath("appData"));
 
 const ROOT = path.join(__dirname, "..");
@@ -38,14 +39,13 @@ const info = new Map();       // webContents.id -> {call, size, shown}: Pop-out-
 // Reservefenster wie im Original („spare window"): ein unsichtbares, fertig geladenes Teams. Das nächste Pop-out
 // übernimmt es und wechselt darin nur den Chat – ohne die Seite neu zu laden.
 let spare = null, spareReady = false, currentChat = "";
+let chatDuringCall = null, mainPreview = false, mainCallUi = false;
 const inCall = new Set();     // webContents.id der Fenster im Gespräch
 
 // ---------------------------------------------------------------- msteams:-Links
 function linkFrom(argv) {
   const a = argv.find((x) => /^msteams:/i.test(x));
-  if (!a) return null;
-  const u = a.replace(/^msteams:\/\//i, "https://").replace(/^msteams:\/?/i, "https://teams.microsoft.com/");
-  return /^https:\/\/teams\.(microsoft|live)\.com\//.test(u) ? u : null;
+  return teamsWebLink(a)?.href || null;
 }
 
 // ---------------------------------------------------------------- Anmeldung: PRT-Cookie vom Identity-Broker
@@ -450,11 +450,19 @@ function show(w) {
   if (w === mainWin && wantMax) { wantMax = false; w.maximize(); }
   w.focus();
 }
-function toggle() { if (mainWin.isVisible() && mainWin.isFocused()) mainWin.hide(); else show(mainWin); }
+function chatWindow() { return chatDuringCall?.win || mainWin; }
+function toggle() { const w = chatWindow(); if (w.isVisible() && w.isFocused()) w.hide(); else show(w); }
 function unread() { const m = /^\((\d+)\)/.exec(mainWin.getTitle()); return m ? +m[1] : 0; }
 
 function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams und Anmelde-Popups bleiben in der App
+  // Manche Teams-Aktionen navigieren direkt oder rufen window.open auf, ohne einen Link anzuklicken.
+  function openCall(url) {
+    if (info.get(wc.id)?.dedicated || !teamsCallLink(url)) return false;
+    popout({ url });
+    return true;
+  }
   wc.setWindowOpenHandler(({ url, frameName }) => {
+    if (openCall(url)) return { action: "deny" };
     // Teams' Anrufmonitor (hook.js, Document Picture-in-Picture): kleines Fenster, das über allem schwebt.
     // Der feste Titel sagt dem KWin-Skript, dass es im Vordergrund bleiben soll.
     if (url === "about:blank" && frameName === "tc-pip" && isMs(wc.getURL()))
@@ -474,9 +482,10 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
     return { action: "deny" };
   });
   wc.on("will-navigate", (e, url) => {
-    if (inApp(url) || /^https:\/\/login\./.test(wc.getURL())) return;   // Anmeldung darf zum Firmen-Login weiterleiten
+    const routed = openCall(url);
+    if (!routed && (inApp(url) || /^https:\/\/login\./.test(wc.getURL()))) return; // Anmeldung darf zum Firmen-Login weiterleiten
     e.preventDefault();
-    if (isWeb(url)) shell.openExternal(url);
+    if (!routed && isWeb(url)) shell.openExternal(url);
     // Teams öffnet manche Links erst als leeres Fenster und lädt dann die Adresse: das leere Fenster wieder schließen
     if (child && /^(about:blank)?$/.test(wc.getURL())) BrowserWindow.fromWebContents(wc)?.close();
   });
@@ -572,6 +581,7 @@ function createWindow(opts, url) {
   });
   w.webContents.on("did-finish-load", () => {
     if (w === mainWin && shareFrame) w.webContents.send("tc", { type: "presenting", on: true });
+    if (w === spare) separateMainChat();
     setTimeout(tint, 4000);
   });
   w.on("page-title-updated", () => setTimeout(tint, 500));
@@ -586,22 +596,63 @@ function createWindow(opts, url) {
 }
 
 function makeSpare() {
-  if (spare || quitting || inCall.size || shareFrame) return;      // nie während eines Gesprächs laden (stört das Mikrofon)
+  if (spare || chatDuringCall || quitting || inCall.size || shareFrame) return; // kein Neuladen im Gespräch (Mikrofon)
+  if ([...info.values()].some(p => p.dedicated && !p.endTimer)) return; // auch nicht beim Beitreten
   const w = spare = createWindow({ show: false, width: 1280, height: 860 });
   info.set(w.webContents.id, {});
-  w.on("closed", () => { if (spare === w) { spare = null; spareReady = false; } });
+  w.on("focus", () => {
+    if (chatDuringCall?.win !== w) return;
+    // KWin aktiviert unter Wayland auch showInactive(). Nur diesen ersten
+    // Fokus zurückgeben, danach entscheidet der Benutzer selbst.
+    if (Date.now() < chatDuringCall.restoreUntil) {
+      chatDuringCall.restoreUntil = 0;
+      mainWin.focus();
+    } else chatDuringCall.used = true;
+  });
+  w.on("closed", () => {
+    if (spare === w) { spare = null; spareReady = false; }
+    if (chatDuringCall?.win === w) chatDuringCall = null;
+  });
 }
 function refill() { setTimeout(makeSpare, 350); }
 function syncSpare() {
   if (currentChat && spare && spareReady && !spare.isDestroyed())
     spare.webContents.send("tc", { type: "open-chat", chat: currentChat, sync: true });
 }
+// Eingehende Anrufe und manche Besprechungskarten haben weder einen Link
+// noch einen eindeutig wiederholbaren Knopf. Die Verbindung im Original
+// belassen und den bereits geladenen Chat daneben freigeben.
+function separateMainChat() {
+  if (mainPreview || inCall.has(mainWin.webContents.id)) {
+    if (chatDuringCall || quitting || shareFrame) return;
+    if (!spare) makeSpare();
+    // Kalender und Anrufliste haben noch keine Chat-Einträge. Das Fenster
+    // kann trotzdem schon unabhängig benutzt werden.
+    if (!spare || (!spareReady && !teamsWebLink(spare.webContents.getURL()))) return;
+    const w = spare;
+    chatDuringCall = { win: w, ready: spareReady, used: false, restoreUntil: mainWin.isVisible() ? Date.now() + 200 : 0 };
+    spare = null; spareReady = false;
+    if (!TEST) w.showInactive();
+  } else if (chatDuringCall) {
+    const { win: w, ready, used } = chatDuringCall;
+    chatDuringCall = null;
+    // Ein benutzter Chat bleibt als normales Pop-out erhalten (Entwürfe).
+    if (!used) {
+      w.hide();
+      spare = w; spareReady = ready; syncSpare();
+    } else refill();
+  }
+}
 function callState(wc, active, fromUi) {
   const p = info.get(wc.id);
+  if (wc === mainWin.webContents) {
+    if (!fromUi && mainCallUi) return;
+    if (fromUi) mainCallUi = active;
+  }
   if (p && fromUi) p.hasCallUi = true;
   if (!fromUi && p?.hasCallUi) return;    // Stille darf ein laufendes Gespräch nicht schließen.
   if (p) {
-    clearTimeout(p.endTimer);
+    clearTimeout(p.endTimer); p.endTimer = null;
     if (active) p.call = null;
   }
   wc.send("tc", { type: "call-mode", on: active });
@@ -617,6 +668,7 @@ function callState(wc, active, fromUi) {
     }
     refill();
   }
+  if (wc === mainWin.webContents) separateMainChat();
   log(`Fenster ${wc.id}: Gespräch ${active ? "begonnen" : "beendet"} (${fromUi ? "Teams" : "Audio"})`);
 }
 function reveal(w) {          // übernommenes Reservefenster zeigen, sobald der Chat offen ist
@@ -628,14 +680,17 @@ function reveal(w) {          // übernommenes Reservefenster zeigen, sobald der
 }
 function popout(p) {          // Chat oder Besprechung im eigenen Fenster
   const chat = /^(19:[^\/?#\s]+|48:notes)$/.test(p.chat || "") ? p.chat : null;
-  const url = inApp(p.url) ? p.url : chat ? HOME + "l/chat/" + chat + "/conversations" : null;
+  const url = p.url ? teamsCallLink(p.url) : chat ? HOME + "l/chat/" + chat + "/conversations" : null;
   if (!url) return;
-  const call = p.call === "audio" || p.call === "video" ? p.call : null;
+  const call = !p.url && ["audio", "video", "join"].includes(p.call) ? p.call : null;
   const size = p.url || call ? [1280, 860] : [560, 820];
   const dedicated = !!(call || p.url);
-  if (call) {
-    for (const [id, entry] of info) {
-      if (entry.chat !== chat || !entry.dedicated || !entry.call) continue;
+  const entry = { call, chat, dedicated, url, opened: Date.now() };
+  if (dedicated) {
+    // Ein Doppelklick oder eine zweite Weiterleitung darf keinen zweiten Anruf auslösen.
+    for (const [id, other] of info) {
+      if (!other.dedicated || other.url !== url || other.endTimer) continue;
+      if (!other.call && !other.preview && !inCall.has(id) && Date.now() - other.opened > 5000) continue;
       const existing = webContents.fromId(id);
       if (existing) { show(BrowserWindow.fromWebContents(existing)); return; }
     }
@@ -643,13 +698,13 @@ function popout(p) {          // Chat oder Besprechung im eigenen Fenster
   if (chat && !p.url && spare && !spare.isDestroyed() && spareReady) {
     const w = spare;
     spare = null; spareReady = false;
-    info.set(w.webContents.id, { call, chat, size, dedicated });
+    info.set(w.webContents.id, { ...entry, size });
     if (call) reveal(w);
     w.webContents.send("tc", { type: "open-chat", chat, call });     // content.js meldet "popout-shown"
     setTimeout(() => reveal(w), 1500);                               // spätestens dann zeigen
   } else {
     const w = createWindow({ width: size[0], height: size[1] }, url);  // ohne Reserve: gleich mit der Ziel-Adresse laden
-    info.set(w.webContents.id, { call, chat, dedicated });
+    info.set(w.webContents.id, entry);
   }
   if (!dedicated) refill();
 }
@@ -669,19 +724,20 @@ ipcMain.handle("tc", async (e, msg) => {
       if (!p) return { popout: false };
       // Der Anruf-Auftrag bleibt, bis der Knopf wirklich gedrückt ist: unterwegs lädt Teams Zwischenseiten
       // (Weiterleitung), die ihn sonst verbrauchen. Nur der Hauptrahmen bekommt ihn.
-      return { popout: true, chat: p.chat, call: e.senderFrame === wc.mainFrame ? p.call : null };
+      return { popout: true, dedicated: !!p.dedicated, chat: p.chat, call: e.senderFrame === wc.mainFrame ? p.call : null };
     }
     case "popout-shown":
       reveal(BrowserWindow.fromWebContents(wc));
       return;
     case "spare-ready":
-      if (spare && wc === spare.webContents) { spareReady = true; syncSpare(); }
+      if (spare && wc === spare.webContents) { spareReady = true; syncSpare(); separateMainChat(); }
+      if (wc === chatDuringCall?.win.webContents) chatDuringCall.ready = true;
       return;
     case "main-chat":           // Reservefenster öffnet vorab denselben Chat: Anrufen und Ausklappen gehen dann sofort
       if (wc === mainWin.webContents && typeof msg.chat === "string") { currentChat = msg.chat; syncSpare(); }
       return;
     case "popout-call-done":
-      if (info.has(wc.id)) info.get(wc.id).call = null;
+      if (e.senderFrame === wc.mainFrame && info.has(wc.id)) info.get(wc.id).call = null;
       return;
     case "popout": case "notif-meeting":
       popout(msg);
@@ -722,6 +778,14 @@ ipcMain.handle("tc", async (e, msg) => {
       notifWc.delete(msg.id);
       if (toastWin) toastSend({ type: "close", id: msg.id });
       return;
+    case "call-preview": {
+      if (e.senderFrame !== wc.mainFrame) return;
+      if (wc === mainWin.webContents) { mainPreview = !!msg.active; separateMainChat(); }
+      const p = info.get(wc.id);
+      if (p) p.preview = !!msg.active;
+      if (p?.dedicated && !p.preview && msg.canceled && !inCall.has(wc.id)) BrowserWindow.fromWebContents(wc)?.close();
+      return;
+    }
     case "call-ui":
       if (e.senderFrame === wc.mainFrame) callState(wc, !!msg.active, true);
       return;
@@ -775,7 +839,8 @@ else app.whenReady().then(() => {
   const read = (f) => fs.readFileSync(path.join(ROOT, "extension", f), "utf8");
   PRELOAD = path.join(app.getPath("userData"), "preload.js");
   fs.writeFileSync(PRELOAD, fs.readFileSync(path.join(__dirname, "preload.js"), "utf8")
-    .replace("__HOOK__", () => JSON.stringify(SOUND_JS + read("hook.js"))).replace("__CONTENT__", () => read("content.js")));
+    .replace("__HOOK__", () => JSON.stringify(SOUND_JS + read("hook.js")))
+    .replace("__CONTENT__", () => read("call-links.js") + "\n" + read("content.js")));
 
   const ses = session.defaultSession;
   const ALLOWED = new Set(["media", "notifications", "fullscreen", "display-capture", "clipboard-read",
@@ -832,14 +897,23 @@ else app.whenReady().then(() => {
   let st = {};
   try { st = JSON.parse(fs.readFileSync(STATE, "utf8")); } catch {}
   const size = st.width >= 720 && st.height >= 500 ? { width: st.width, height: st.height } : {};
+  const initial = linkFrom(process.argv), initialCall = teamsCallLink(initial);
   mainWin = createWindow(Object.assign({ show: !process.argv.includes("--hidden"), minWidth: 720, minHeight: 500 }, size),
-                         linkFrom(process.argv) || HOME);
+                         initialCall ? HOME : initial || HOME);
   wantMax = !!st.maximized;
   if (mainWin.isVisible()) show(mainWin);
+  if (initialCall) popout({ url: initialCall });
   const saveState = () => { try { fs.writeFileSync(STATE, JSON.stringify(Object.assign(mainWin.getNormalBounds(),
                                                     { maximized: mainWin.isMaximized() }))); } catch {} };
   mainWin.on("close", (e) => { saveState(); if (!quitting) { e.preventDefault(); mainWin.hide(); } });   // läuft versteckt weiter
   mainWin.on("focus", () => mainWin.flashFrame(false));
+  // Bei einem vollständigen Seitenwechsel kann die alte Vorschau kein Ende mehr melden.
+  mainWin.webContents.on("did-navigate", () => {
+    if (!inCall.delete(mainWin.webContents.id) && !mainPreview && !mainCallUi) return;
+    mainPreview = mainCallUi = false;
+    separateMainChat();
+    refill();
+  });
   mainWin.webContents.once("did-finish-load", () => setTimeout(makeSpare, 800));
   mainWin.on("page-title-updated", () => {
     const n = unread();
@@ -852,8 +926,8 @@ else app.whenReady().then(() => {
   function trayMenu() {
     if (!tray || tray.isDestroyed()) return;
     tray.setContextMenu(Menu.buildFromTemplate([
-    { label: "Open Teams", click: () => show(mainWin) },
-    { label: "Hide", click: () => mainWin.hide() },
+    { label: "Open Teams", click: () => show(chatWindow()) },
+    { label: "Hide", click: () => chatWindow().hide() },
     { type: "separator" },
     devices.menu("playback"), devices.menu("record"),
     { label: "Seitentitel beim Einfügen online abrufen", type: "checkbox", checked: webTitles,
@@ -865,7 +939,7 @@ else app.whenReady().then(() => {
         } catch { trayMenu(); }
       } },
     { type: "separator" },
-    { label: "Reload", click: () => mainWin.webContents.reload() },
+    { label: "Reload", click: () => chatWindow().webContents.reload() },
     { label: "Quit", click: () => { quitting = true; app.quit(); } },
   ]));
   }
@@ -896,8 +970,12 @@ else app.whenReady().then(() => {
     const st = argv.find((a) => a.startsWith("--share-test="));      // Rahmen und Leiste 8 s zeigen: --share-test=DP-1
     if (st) return shareStart(null, st.slice(13), "0x0").then(() => setTimeout(() => { if (!shareFrame) shareEnd(); }, 8000));
     const u = linkFrom(argv);
-    if (u) mainWin.loadURL(u);
-    show(mainWin);
+    if (teamsCallLink(u)) return popout({ url: u });
+    if (u) {
+      if (chatDuringCall) chatDuringCall.used = true;
+      chatWindow().loadURL(u);
+    }
+    show(chatWindow());
   });
 });
 app.on("before-quit", () => { quitting = true; });

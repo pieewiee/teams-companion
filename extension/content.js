@@ -1,56 +1,129 @@
 // Fügt Teams im Browser die Pop-out-Funktionen des Desktop-Clients hinzu.
 (() => {
   const CHAT_RE = /19:[^|~\s"]+@(?:thread\.v2|thread\.tacv2|thread\.skype|unq\.gbl\.spaces)|48:notes/;
-  let isPopout = false;
+  let isPopout = false, isCallWindow = false, pendingCall = false;
   let lastChat = null, lastChatAt = 0;
+  const diag = (t) => chrome.runtime.sendMessage({ type: "diag", text: t }, () => void chrome.runtime.lastError);
 
-  // --- Pop-out-Fenster: zugewiesenen Chat öffnen
+  // Ein ausgeklappter Chat darf selbst ein Anruffenster öffnen. Nur im
+  // Anruffenster muss der an Teams weitergereichte Klick ungehindert ankommen.
   chrome.runtime.sendMessage({ type: "popout-info" }, (r) => {
-    if (!r || !r.popout) return;
+    if (!r?.popout) return;
     isPopout = true;
-    window.postMessage({ __tc: "to-page", type: "popout" }, location.origin);
+    isCallWindow = r.dedicated ?? !!(r.url || r.call);
+    checkReady();
     if (r.navigate) location.replace(r.url || "https://teams.microsoft.com/l/chat/" + r.chat + "/conversations");
-    else if (r.call) startCall(r.call, r.chat);
+    else if (r.call) { pendingCall = true; startCall(r.call, r.chat); }
   });
 
-  // --- Anrufen im eigenen Fenster: im Hauptfenster "Audio call"/"Video call" abfangen, ein Pop-out mit dem
-  // Chat öffnen und dort den Anruf starten (Teams im neuen Fenster ist dann fertig geladen, bevor er beginnt).
-  const diag = (t) => chrome.runtime.sendMessage({ type: "diag", text: t }, () => void chrome.runtime.lastError);
-  document.addEventListener("click", (e) => {
-    if (isPopout || !e.target.closest) return;
-    const audio = e.target.closest('[data-tid="default-chat-call-audio-button"]');
-    const item = !audio && e.target.closest('[role="menuitem"]');
-    const kind = audio ? "audio" : item && /video ?call|videoanruf/i.test(item.textContent || "") ? "video" : null;
-    if (!kind) return;
-    const chat = selectedChat();
-    if (!chat) { diag("Anrufen: Chat nicht erkannt, Anruf bleibt im Hauptfenster"); return; }
+  // Outlook-Kalender im iframe. Vor Teams verarbeiten, sonst tritt auch das Hauptfenster bei.
+  window.addEventListener("message", e => {
+    if (isCallWindow) return;
+    let d = e.data;
+    if (typeof d === "string") {
+      if (!d.includes("meeting.joinMeeting")) return;
+      try { d = JSON.parse(d); } catch { return; }
+    }
+    if (d?.func !== "meeting.joinMeeting") return;
+    const url = teamsCallLink(d.args?.[0]?.joinWebUrl);
+    if (!url) return;
+    e.stopImmediatePropagation();
+    chrome.runtime.sendMessage({ type: "popout", url });
+  }, true);
+
+  const controls = {
+    audio: ["default-chat-call-audio-button", "chat-call-audio-button", "dropdown-audio-call-primary-btn",
+            "dropdown-audio-call-btn", "inline-chat-audio-call-button"],
+    video: ["default-chat-call-video-button", "chat-call-video-button", "dropdown-video-call-btn", "inline-chat-video-call-button"],
+    join: ["chat-join-button", "call-join-button"],
+  };
+  const selector = names => names.map(name => '[data-tid="' + name + '"]').join(",");
+  const callButtons = selector(Object.values(controls).flat());
+  const more = '[data-tid="dropdown-calling-toggle-more-options-btn"]';
+  const disabled = b => b.disabled || b.getAttribute("aria-disabled") === "true";
+  function menuKind(item) {
+    const label = (item?.textContent || "").trim();
+    if (/^(video ?call|videoanruf)\b/i.test(label)) return "video";
+    if (/^(audio ?call|audioanruf)\b/i.test(label)) return "audio";
+  }
+  function callChat(button) {
+    const row = button.closest('[role="treeitem"]');
+    if (row) return chatIdOf(row);
+    // Keine Nummern, Kontaktkarten oder Beiträge mit dem offenen Chat verwechseln.
+    if (button.closest('[data-mid],[role="dialog"],[role="listitem"]')) return null;
+    const pane = button.closest("[data-track-thread-id]");
+    if (pane) return CHAT_RE.exec(pane.dataset.trackThreadId)?.[0];
+    const selected = chatIdOf(document.querySelector('[role="treeitem"][aria-selected="true"]'));
+    const threads = new Set([...document.querySelectorAll("[data-track-thread-id]")]
+      .filter(x => x.checkVisibility()).map(x => CHAT_RE.exec(x.dataset.trackThreadId)?.[0]).filter(Boolean));
+    if (selected) threads.add(selected);
+    return threads.size === 1 ? [...threads][0] : null;
+  }
+
+  let menuOpened = 0;
+  function routeClick(e) {
+    if (isCallWindow || !e.target.closest || e.defaultPrevented) return;
+    const link = e.target.closest('a[href],:is(button,[role="button"],[role="menuitem"]):is([data-join-web-url],[data-join-url],[data-meeting-url])');
+    if (link) {
+      if (disabled(link)) return;
+      const url = teamsCallLink(link.href) || teamsCallLink(link.dataset.joinWebUrl || link.dataset.joinUrl || link.dataset.meetingUrl);
+      if (url) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        chrome.runtime.sendMessage({ type: "popout", url });
+        return;
+      }
+    }
+    if (e.type !== "click") return;
+    const inMenu = Date.now() - menuOpened < 15000;
+    menuOpened = e.target.closest(more) ? Date.now() : 0;
+    const item = e.target.closest('[role="menuitem"]');
+    const button = e.target.closest(callButtons) || (inMenu && item);
+    if (!button || disabled(button)) return;
+    const kind = Object.keys(controls).find(k => controls[k].includes(button.dataset.tid)) || menuKind(item);
+    const chat = kind && callChat(button);
+    if (!chat) return;
     e.preventDefault(); e.stopImmediatePropagation();
     if (item) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    diag(`Anrufen (${kind}): im eigenen Fenster`);
     chrome.runtime.sendMessage({ type: "popout", chat, call: kind });
-  }, true);
+  }
+  window.addEventListener("click", routeClick, true);
+  window.addEventListener("auxclick", e => { if (e.button === 1) routeClick(e); }, true);
+
+  // Wer im neuen Fenster selbst aktiv wird, übernimmt. Ein noch ladender
+  // Knopf darf dann nicht später ein zweites Mal oder im falschen Chat wählen.
+  function finishCallRequest() {
+    pendingCall = false;
+    chrome.runtime.sendMessage({ type: "popout-call-done" });
+  }
+  for (const type of ["pointerdown", "keydown"])
+    window.addEventListener(type, e => { if (pendingCall && e.isTrusted) finishCallRequest(); }, true);
+
+  // Erst bei eindeutig passendem Chat auslösen. "Beitreten" ist weder ein
+  // neuer Anruf noch die Bestätigung von Mikrofon/Kamera in der Vorschau.
   async function startCall(kind, chat) {
-    // Im Reservefenster war vorher ein anderer Chat offen: nie den Anruf-Knopf des falschen Chats drücken
-    const right = () => !chat || threadMatches(chat);
-    const wait = async (sel, test) => {
-      for (let i = 0; i < 240; i++) {
-        const el = [...document.querySelectorAll(sel)].find((b) => (!test || test(b)) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
-        if (el && right()) return el;
-        await new Promise((r) => setTimeout(r, 80));
-      }
-      return null;
-    };
-    if (kind === "audio") {
-      const b = await wait('[data-tid="default-chat-call-audio-button"]');
-      if (b && right()) { b.click(); chrome.runtime.sendMessage({ type: "popout-call-done" }); }
-      diag(b ? "Anruf-Fenster: Audioanruf gestartet" : "Anruf-Fenster: Anruf-Knopf nicht gefunden");
-    } else {
-      const m = await wait('[data-tid="dropdown-calling-toggle-more-options-btn"]');
-      if (m && right()) m.click();
-      const v = m && await wait('[role="menuitem"]', (x) => /video ?call|videoanruf/i.test(x.textContent || ""));
-      if (v && right()) { v.click(); chrome.runtime.sendMessage({ type: "popout-call-done" }); }
-      diag(v ? "Anruf-Fenster: Videoanruf gestartet" : "Anruf-Fenster: Video-Knopf nicht gefunden");
+    if (!controls[kind] || !chat) return;
+    const buttons = selector(controls[kind]);
+    let expanded = false, matched = false;
+    for (let i = 0; i < 240; i++) {
+      if (!pendingCall) return;
+      if (wasCalling || wasPreview) return finishCallRequest();
+      if (threadMatches(chat)) {
+        matched = true;
+        const ready = b => !disabled(b) && b.checkVisibility() && callChat(b) === chat;
+        const b = [...document.querySelectorAll(buttons)].find(ready) ||
+          (expanded && [...document.querySelectorAll('[role="menuitem"]')].find(x => ready(x) && menuKind(x) === kind));
+        if (b) {
+          finishCallRequest();
+          b.click();
+          return;
+        }
+        const toggle = !expanded && kind !== "join" && document.querySelector(more);
+        if (toggle && ready(toggle)) { expanded = true; toggle.click(); }
+      } else if (matched) break;
+      await new Promise(r => setTimeout(r, 80));
     }
+    finishCallRequest();
+    diag("Anruf-Fenster: Kein passender Knopf im Zielchat");
   }
 
   // --- Reservefenster: Chat ohne Neuladen öffnen (Eintrag in der Liste anklicken); steht er dort nicht,
@@ -59,6 +132,7 @@
   const threadMatches = chat => (CHAT_RE.exec(openThread()) || [])[0] === chat;
   chrome.runtime.onMessage.addListener(async (m) => {
     if (m.type !== "open-chat" || window !== top) return;
+    if (!m.sync) isCallWindow = pendingCall = !!m.call;
     const alreadyOpen = threadMatches(m.chat);
     const item = alreadyOpen ? null : [...document.querySelectorAll('[role="treeitem"]')].find((x) => chatIdOf(x) === m.chat);
     if (item) item.click();
@@ -69,6 +143,7 @@
       if (!open) await new Promise((r) => setTimeout(r, 50));
     }
     chrome.runtime.sendMessage({ type: "popout-shown" });
+    if (m.call && !pendingCall) return;
     if (!open) {
       diag("Reservefenster: Chat nicht in der Liste, lade per Direktlink");
       location.replace(location.origin + "/l/chat/" + m.chat + "/conversations");
@@ -95,14 +170,6 @@
   function popout(chat) {
     if (chat) chrome.runtime.sendMessage({ type: "popout", chat });
   }
-
-  // --- Besprechungslinks (mit context=) im eigenen Fenster öffnen statt im Hauptfenster
-  document.addEventListener("click", (e) => {
-    const a = e.target.closest && e.target.closest('a[href*="/l/meetup-join/"]');
-    if (!a || isPopout || !/context=/.test(a.href)) return;
-    e.preventDefault(); e.stopImmediatePropagation();
-    chrome.runtime.sendMessage({ type: "popout", url: a.href });
-  }, true);
 
   // --- Doppelklick auf einen Chat in der Liste
   document.addEventListener("dblclick", (e) => {
@@ -584,9 +651,30 @@
   // Auch erfolglose, abgebrochene und stummgeschaltete Anrufe haben eine Auflegen-Schaltfläche.
   // Auf Teams' bestätigten UI-Wechsel warten, damit der Bestätigungsdialog offen bleiben kann.
   const hangup = '[data-tid="hangup-main-btn"],#hangup-main-btn,[data-tid="hangup-button"],#hangup-button,[data-tid="calling-hangup-main-button"]';
+  const preview = selector(["calling-prejoin-screen", "calling-pre-join-screen", "calling-prejoin-render-content-container",
+    "calling-prejoin-join-button", "calling-prejoin/v2-join-button", "prejoin-join-button"]);
+  let wasPreview = false, previewTimer = 0, canceled = false;
+  function checkPreview(active) {
+    if (chrome.runtime.id !== "teams-app") return;
+    if (!active && document.querySelector(preview)?.checkVisibility()) {
+      clearTimeout(previewTimer); previewTimer = 0;
+      if (!wasPreview) chrome.runtime.sendMessage({ type: "call-preview", active: true });
+      wasPreview = true;
+    } else if (wasPreview && (active || !previewTimer)) {
+      // Teams baut die Vorschau beim Wechsel von Geräten und beim Beitritt neu auf.
+      clearTimeout(previewTimer);
+      const end = () => {
+        previewTimer = 0; wasPreview = false;
+        chrome.runtime.sendMessage({ type: "call-preview", active: false, canceled: canceled && !active });
+        canceled = false;
+      };
+      if (active) end(); else previewTimer = setTimeout(end, 1800);
+    }
+  }
   let wasCalling = false, leaveTimer = 0, clickedAt = 0;
   document.addEventListener("click", e => {
     if (e.target.closest?.(hangup)) clickedAt = Date.now();
+    if (wasPreview && e.target.closest?.('[data-tid="prejoin-cancel-button"]')) canceled = true;
   }, true);
   function checkCallingUi() {
     if (window !== top) return;
@@ -607,9 +695,16 @@
         chrome.runtime.sendMessage({ type: "call-ui", active: false });
       }, Date.now() - clickedAt < 2000 ? 300 : 1800);
     }
+    checkPreview(wasCalling);
   }
 
   let readySent = false, mainChat = "", mainChatTimer = 0;
+  function checkReady() {
+    if (isPopout && !readySent && window === top && document.querySelector('[role="treeitem"][data-item-type="chat"]')) {
+      readySent = true;
+      chrome.runtime.sendMessage({ type: "spare-ready" });
+    }
+  }
   new MutationObserver(() => {
     if (!isPopout && window === top) {     // Hauptfenster: offenen Chat melden, damit das Reservefenster mitläuft
       const c = (CHAT_RE.exec(openThread()) || [""])[0];
@@ -619,10 +714,7 @@
         mainChatTimer = setTimeout(() => chrome.runtime.sendMessage({ type: "main-chat", chat: c }), 180);
       }
     }
-    if (isPopout && !readySent && window === top && document.querySelector('[role="treeitem"][data-item-type="chat"]')) {
-      readySent = true;                    // Chatliste steht: als Reservefenster einsatzbereit
-      chrome.runtime.sendMessage({ type: "spare-ready" });
-    }
+    checkReady();
     checkCallingUi();
     markTitle();
     document.querySelectorAll('[role="menu"]').forEach(addMenuItem);
