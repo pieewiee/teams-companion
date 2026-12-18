@@ -1,4 +1,5 @@
 const path = require("node:path");
+const { execFile } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 
 function titleText(text, url) {
@@ -53,4 +54,19 @@ function linkFormats(url, title) {
   return { "text/plain": title, "text/html": '<a href="' + esc(url) + '">' + esc(title) + '</a>' };
 }
 
-module.exports = { titleText, localTitle, linkFormats };
+// Only called after a native paste of one URL. Send it through stdin so
+// neither the browser history nor process arguments contain the pasted URL.
+async function publicTitle(url) {
+  if (typeof url !== "string" || url.length > 8192 || !URL.canParse(url)) return null;
+  const target = new URL(url);
+  if (target.protocol !== "https:" || target.username || target.password || target.port) return null;
+  target.hash = "";
+  return new Promise(resolve => {
+    const child = execFile("/usr/bin/python3", ["-I", path.join(__dirname, "web_title.py")],
+      { timeout: 3500, maxBuffer: 4096 }, (err, output) => resolve(err ? null : titleText(output, url)));
+    child.stdin.on("error", () => {});
+    child.stdin.end(target.href);
+  });
+}
+
+module.exports = { titleText, localTitle, linkFormats, publicTitle };

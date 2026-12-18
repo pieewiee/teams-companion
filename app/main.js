@@ -5,7 +5,7 @@ const { app, BrowserWindow, Tray, Menu, Notification, webContents, ipcMain, shel
 const { execFile, spawn } = require("child_process");
 const fs = require("fs"), path = require("path");
 
-const { titleText, localTitle, linkFormats } = require("./link-title");
+const { titleText, localTitle, linkFormats, publicTitle } = require("./link-title");
 const browserTitle = url => localTitle(url, app.getPath("home"), app.getPath("appData"));
 
 const ROOT = path.join(__dirname, "..");
@@ -32,6 +32,8 @@ app.userAgentFallback = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHT
 let mainWin = null, tray = null, quitting = false;
 // Testlauf neben der echten App: unsichtbar (keine Fenster auf dem Bildschirm, kein Tray-Symbol, keine Kürzel)
 const TEST = process.argv.includes("--test");
+const localTitlesOnly = path.join(app.getPath("userData"), "local-titles-only");
+let webTitles = !fs.existsSync(localTitlesOnly);
 const info = new Map();       // webContents.id -> {call, size, shown}: Pop-out-Fenster (auch das Reservefenster)
 // Reservefenster wie im Original („spare window"): ein unsichtbares, fertig geladenes Teams. Das nächste Pop-out
 // übernimmt es und wechselt darin nur den Chat – ohne die Seite neu zu laden.
@@ -735,7 +737,10 @@ ipcMain.handle("tc", async (e, msg) => {
           if (url === msg.url && title) return { title };
         }
       } catch { /* Ohne Lesezeichen bleibt die lokale Titelsuche. */ }
-      return { title: browserTitle(msg.url) };
+      const local = browserTitle(msg.url);
+      if (local || !webTitles) return { title: local };
+      const title = await publicTitle(msg.url);
+      return { title: webTitles ? title : null };
     }
     case "diag": case "notif-diag":
       log(`[Fenster ${wc.id}] ${msg.text}`);
@@ -832,6 +837,14 @@ else app.whenReady().then(() => {
     { label: "Hide", click: () => mainWin.hide() },
     { type: "separator" },
     devices.menu("playback"), devices.menu("record"),
+    { label: "Seitentitel beim Einfügen online abrufen", type: "checkbox", checked: webTitles,
+      click(item) {
+        try {
+          if (item.checked) fs.rmSync(localTitlesOnly, { force: true });
+          else fs.writeFileSync(localTitlesOnly, "", { mode: 0o600 });
+          webTitles = item.checked;
+        } catch { trayMenu(); }
+      } },
     { type: "separator" },
     { label: "Reload", click: () => mainWin.webContents.reload() },
     { label: "Quit", click: () => { quitting = true; app.quit(); } },

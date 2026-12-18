@@ -18,6 +18,12 @@ app.whenReady().then(() => protocol.handle("https", () => new Response(
   '<!doctype html><body><div class="ck-editor" id="box" contenteditable="true"></div><input id="simple"></body>',
   { headers: { "Content-Type": "text/html" } })));
 process.argv.push("--test");
+// No clipboard metadata or matching browser history, as in an RDP paste.
+const webUrl = "https://example.test/edge-only", webRequests = [];
+require("../app/link-title").publicTitle = async address => {
+  webRequests.push(address);
+  return address === webUrl ? "Edge Page Title" : null;
+};
 require("../app/main.js");
 app.whenReady().then(async () => {
   while (!BrowserWindow.getAllWindows().length) await sleep(20);
@@ -68,6 +74,14 @@ app.whenReady().then(async () => {
     assert.equal(await run("simple.value"), "");
   }
   clipboard.readText = read;
+  assert.deepEqual(webRequests, []);
+  await clipboard.writeText(webUrl);
+  assert.deepEqual(await paste(), ["Edge Page Title", webUrl]);
+  assert.deepEqual(webRequests, [webUrl]);
+  await run("box.innerHTML='';box.focus();true");
+  await shortcut("V", ["control", "shift"]);
+  assert.equal(await run("box.textContent"), webUrl);
+  assert.deepEqual(webRequests, [webUrl]);
   await clipboard.writeText(url + "-missing");
   assert.equal((await paste())[0], url + "-missing");
   await clipboard.write([new ClipboardItem({ "text/plain": url, "text/html": '<a href="' + url + '"><b>Manuell</b></a>' })]);
@@ -130,6 +144,10 @@ app.whenReady().then(async () => {
     await run('ed.setData(""); ed.editing.view.focus(); true');
     await shortcut("V");
     assert.deepEqual(await run("[edit.querySelector('a')?.textContent,edit.querySelector('a')?.href]"), [label, url]);
+    await clipboard.writeText(webUrl);
+    await run('ed.setData(""); ed.editing.view.focus(); true');
+    await shortcut("V");
+    assert.equal(await run("ed.getData()"), '<p><a href="' + webUrl + '">Edge Page Title</a></p>');
     await run("ed.destroy()");
     console.log("OK – CKEditor 5 saved the titled link with the full target URL");
   }

@@ -8,7 +8,7 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 - Share a screen or window with a red border and a draggable presenter toolbar. Turn computer audio on or off at any point without restarting the share.
 - Reply to messages and handle incoming calls from desktop notifications. Extra windows suppress duplicate notification sounds.
 - Copy a selected URL with Ctrl + C or use **Link kopieren** to copy a clickable page title. **Linkadresse kopieren** copies just the address.
-- Paste a URL with Ctrl + V. The editor inserts the URL immediately and adds a title while the link and caret remain in place. Titles come from the clipboard or the default local Edge, Chrome, or Chromium history. An in-page anchor can match the underlying page. The full link target is preserved. The client never fetches the page and keeps the address visible if no title is available.
+- Paste a URL with Ctrl + V. The editor inserts the URL immediately and adds a title while the link and caret remain in place. Titles come from the clipboard or the default local Edge, Chrome, or Chromium history. An in-page anchor can match the underlying page. The full link target is preserved. If those sources have no title, the client can request it from a public HTTPS page. The address stays visible if no title is available.
 - Open `msteams:` links and use an existing Microsoft Identity Broker for sign-in.
 
 ## Installation
@@ -40,6 +40,12 @@ Keep the repository in place. The launcher in `~/.local/bin` is a symbolic link 
 
 Closing the main window leaves Teams running in the background.
 
+## Link titles and privacy
+
+Edge and remote desktop sessions sometimes copy only the URL. By default, when you paste a single URL into the chat editor and no local title is available, the client requests the page directly. The website can see the request, including the path, query and your IP address. This happens before you send the message. There is no third-party preview service, authentication, browser cookie, JavaScript execution or cross-host redirect. The lookup skips private network addresses, nonstandard ports and common account or action links. Some signed or private pages may have no usable title.
+
+Use **Ctrl + Shift + V** to paste plain text without a lookup. To disable online lookups entirely, uncheck **Seitentitel beim Einfügen online abrufen** in the Teams tray menu.
+
 ## Screen sharing and privacy
 
 The expanded toolbar has three extra controls.
@@ -67,6 +73,7 @@ The tests use sample data and local HTML pages. The window tests require a graph
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"
 ELECTRON_RUN_AS_NODE=1 "$E" tests/link-title.js
+python3 -B tests/web-title.py
 ELECTRON_RUN_AS_NODE=1 "$E" tests/presenter-placement.js
 "$E" tests/call-windows.js
 "$E" tests/share-sound.js
