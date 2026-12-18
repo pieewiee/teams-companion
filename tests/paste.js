@@ -148,6 +148,25 @@ app.whenReady().then(async () => {
     await run('ed.setData(""); ed.editing.view.focus(); true');
     await shortcut("V");
     assert.equal(await run("ed.getData()"), '<p><a href="' + webUrl + '">Edge Page Title</a></p>');
+    // Reproduce Teams' text schema, which has no standard linkHref command.
+    await run(`
+      ed.model.schema.extend("$text", { allowAttributes: "href" });
+      ed.model.schema.addAttributeCheck((context, name) => name === "linkHref" ? false : undefined);
+      ed.conversion.for("downcast").attributeToElement({
+        model: "href",
+        view: (href, { writer }) => writer.createAttributeElement("a", { href })
+      });
+      ed.setData("<p>Text&nbsp;</p>");
+      ed.editing.view.focus();
+      ed.model.change(w => w.setSelection(ed.model.document.getRoot().getChild(0), "end"));
+      true
+    `);
+    assert.equal(await run('ed.model.schema.checkAttributeInSelection(ed.model.document.selection, "linkHref")'), false);
+    await clipboard.writeText(url);
+    await shortcut("V");
+    assert.equal(await run("ed.getData()"), '<p>Text <a href="https://example.test/path?q=1&amp;b=2#hello">Projekt &lt;Q4&gt; &amp; Start</a></p>');
+    assert.equal(await run('ed.model.document.selection.hasAttribute("href")'), false);
+    console.log("OK – Teams href schema, title, query, fragment and caret");
     await run("ed.destroy()");
     console.log("OK – CKEditor 5 saved the titled link with the full target URL");
   }

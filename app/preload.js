@@ -66,14 +66,18 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
     const items = Array.from(range.getItems());
     if (!items.length || items.some(item => !item.is("$textProxy")) ||
         items.map(item => item.data).join("") !== url) return true;
-    if (!model.schema.checkAttributeInSelection(model.document.selection, "linkHref")) return true;
+    // Teams uses "href" on text nodes. The standard CKEditor link plugin
+    // uses "linkHref". Check the pasted text itself, even at a link boundary.
+    const attribute = ["href", "linkHref"].find(key =>
+      items.every(item => model.schema.checkAttribute(item, key)));
+    if (!attribute) return true;
     const attrs = Object.fromEntries(items[0].getAttributes());
-    attrs.linkHref = url;
+    attrs[attribute] = url;
     model.change(writer => {
       writer.remove(range);
       writer.insertText(title, attrs, start);
       writer.setSelection(start.getShiftedBy(title.length));
-      writer.removeSelectionAttribute("linkHref");
+      writer.removeSelectionAttribute(attribute);
     });
     return true;
   }
