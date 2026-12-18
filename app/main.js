@@ -738,7 +738,7 @@ ipcMain.handle("tc", async (e, msg) => {
         }
       } catch { /* Ohne Lesezeichen bleibt die lokale Titelsuche. */ }
       const local = browserTitle(msg.url);
-      if (local || !webTitles) return { title: local };
+      if (local || !webTitles || msg.localOnly) return { title: local };
       const title = await publicTitle(msg.url);
       return { title: webTitles ? title : null };
     }

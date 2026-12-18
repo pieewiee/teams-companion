@@ -207,22 +207,34 @@
     // CKEditor renders non-breaking spaces and a zero-width caret filler
     // around links. They are absent from its text model.
     const normalized = text => text.replace(/\u2060{7}/g, "").replace(/\u00a0/g, " ");
-    const prefix = normalized(before.toString()), expected = prefix + url + normalized(after.toString());
-    async function enrich(name) {
-      if (!name || name === url || name.length > 512 || seq !== pasteSequence ||
-          !editor.isConnected || !editor.contains(document.activeElement) ||
-          normalized(editor.textContent) !== expected || !selection.isCollapsed || !editor.contains(selection.focusNode)) return;
+    const prefix = normalized(before.toString()), suffix = normalized(after.toString());
+    const ck = editor.matches('[data-tid="ckeditor"],.ck-editor__editable');
+    function currentLabel() {
+      if (seq !== pasteSequence || !editor.isConnected || !editor.contains(document.activeElement) ||
+          !selection.isCollapsed || !editor.contains(selection.focusNode)) return null;
       const caret = document.createRange();
       caret.selectNodeContents(editor);
       caret.setEnd(selection.focusNode, selection.focusOffset);
-      if (normalized(caret.toString()) !== prefix + url) return;
+      const left = normalized(caret.toString());
+      if (!left.startsWith(prefix) || normalized(editor.textContent) !== left + suffix) return null;
+      const display = left.slice(prefix.length);
+      if (display === url) return url;
+      // Teams may abbreviate a long address during a native paste.
+      // Check the actual target again inside the editor model before replacing it.
+      if (ck && /^https?:\/\/.*(?:…|\.{3})$/i.test(display) &&
+          url.startsWith(display.replace(/(?:…|\.{3})$/, ""))) return display;
+      return null;
+    }
+    async function enrich(name) {
+      if (!name || name === url || name.length > 512) return;
+      const display = currentLabel();
+      if (!display) return;
       if (typeof applyEditorTitle === "function") {
         try {
-          if (await applyEditorTitle(url, name)) return;
+          if (await applyEditorTitle(url, name, display)) return;
         } catch { return; }
-        if (seq !== pasteSequence || !editor.contains(document.activeElement) ||
-            editor.textContent !== expected || !selection.isCollapsed || caret.toString() !== prefix + url) return;
       }
+      if (display !== url || currentLabel() !== url) return;
       const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
       let offset = prefix.length;
       while (walker.nextNode()) {
@@ -241,8 +253,18 @@
         return;
       }
     }
+    // Edge can take several seconds to commit a newly opened tab to History.
+    // Retry only local metadata while the same link is still at the caret.
+    const delays = [1200, 3000, 6500];
+    function lookup(attempt) {
+      chrome.runtime.sendMessage({ type: "title-for-url", url, localOnly: attempt > 0 }, r => {
+        if (r?.title) { enrich(r.title.trim()); return; }
+        if (ck && attempt < delays.length && typeof applyEditorTitle === "function")
+          setTimeout(() => { if (currentLabel()) lookup(attempt + 1); }, delays[attempt]);
+      });
+    }
     if (title) setTimeout(() => enrich(title), 0);
-    else chrome.runtime.sendMessage({ type: "title-for-url", url }, r => enrich(r?.title?.trim()));
+    else lookup(0);
   }, true);
 
   // --- Brücke Seite <-> Erweiterung für Benachrichtigungen (hook.js)

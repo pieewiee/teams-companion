@@ -42,7 +42,7 @@ Closing the main window leaves Teams running in the background.
 
 ## Link titles and privacy
 
-Edge and remote desktop sessions sometimes copy only the URL. By default, when you paste a single URL into the chat editor and no local title is available, the client requests the page directly. The website can see the request, including the path, query and your IP address. This happens before you send the message. There is no third-party preview service, authentication, browser cookie, JavaScript execution or cross-host redirect. The lookup skips private network addresses, nonstandard ports and common account or action links. Some signed or private pages may have no usable title.
+Edge and remote desktop sessions sometimes copy only the URL. If Edge is still saving a new page to its history, Teams Companion checks locally again for a few seconds while the caret remains at the pasted link. A shortened link is updated only if its full target still matches. By default, when you paste a single URL into the chat editor and no local title is available, the client requests the page directly. The website can see the request, including the path, query and your IP address. This happens before you send the message. There is no third-party preview service, authentication, browser cookie, JavaScript execution or cross-host redirect. The lookup skips private network addresses, nonstandard ports and common account or action links. Some signed or private pages may have no usable title.
 
 Use **Ctrl + Shift + V** to paste plain text without a lookup. To disable online lookups entirely, uncheck **Seitentitel beim Einfügen online abrufen** in the Teams tray menu.
 

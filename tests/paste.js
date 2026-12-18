@@ -182,6 +182,30 @@ app.whenReady().then(async () => {
     assert.equal(await run("ed.getData()"), '<p>Text <a href="https://example.test/path?q=1&amp;b=2#hello">Projekt &lt;Q4&gt; &amp; Start</a></p>');
     assert.equal(await run('ed.model.document.selection.hasAttribute("href")'), false);
     console.log("OK – Teams href schema, title, query, fragment and caret");
+    const fresh = "https://example.test/commits?until=refs%2Fheads%2Fmain#updates";
+    const shortened = "https://example.test/commits?until=refs%2Fheads…";
+    await run(`
+      ed.setData(""); ed.editing.view.focus();
+      edit.addEventListener("paste", e => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        ed.model.change(w => ed.model.insertContent(w.createText(${JSON.stringify(shortened)},
+          { href: e.clipboardData.getData("text/plain") })));
+      }, { capture: true, once: true });
+      true
+    `);
+    await clipboard.writeText(fresh);
+    await shortcut("V");
+    assert.equal(await run("edit.querySelector('a')?.textContent"), shortened);
+    // Edge commits the URL after the initial lookup has already finished.
+    const history = new DatabaseSync(path.join(dir, "History"));
+    history.prepare("insert into urls values(?,?,?)").run(fresh, "Recent commits", 13300000000000001n);
+    history.close();
+    for (let n = 0; n < 25 && await run("edit.querySelector('a')?.textContent") === shortened; n++) await sleep(100);
+    assert.deepEqual(await run("[edit.querySelector('a')?.textContent,edit.querySelector('a')?.href]"),
+      ["Recent commits", fresh]);
+    assert.equal(webRequests.filter(address => address === fresh).length, 1);
+    console.log("OK – shortened label, late Edge title and no repeated online lookup");
     await run("ed.destroy()");
     console.log("OK – CKEditor 5 saved the titled link with the full target URL");
   }

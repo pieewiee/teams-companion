@@ -100,24 +100,30 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
 
   // CKEditor owns a separate document model. Editing only the DOM can leave
   // the outgoing message unchanged even if the draft briefly looks correct.
-  function titleInEditor(url, title) {
+  function titleInEditor(url, title, display) {
     const editable = document.activeElement;
     const editor = editable?.ckeditorInstance;
     if (!editor?.model) return false;
     const model = editor.model;
     if (editor.isReadOnly || !model.document.selection.isCollapsed) return true;
     const end = model.document.selection.getFirstPosition();
-    if (!end || end.offset < url.length) return true;
-    const start = end.getShiftedBy(-url.length);
+    if (!end || end.offset < display.length) return true;
+    const start = end.getShiftedBy(-display.length);
     const range = model.createRange(start, end);
     const items = Array.from(range.getItems());
     if (!items.length || items.some(item => !item.is("$textProxy")) ||
-        items.map(item => item.data).join("") !== url) return true;
+        items.map(item => item.data).join("") !== display) return true;
     // Teams uses "href" on text nodes. The standard CKEditor link plugin
     // uses "linkHref". Check the pasted text itself, even at a link boundary.
     const attribute = ["href", "linkHref"].find(key =>
       items.every(item => model.schema.checkAttribute(item, key)));
     if (!attribute) return true;
+    // A shortened label is only eligible if every text run still links
+    // to the original address, including its query and fragment.
+    if (display !== url && !items.every(item => {
+      const href = item.getAttribute(attribute);
+      return href && URL.canParse(href) && new URL(href).href === new URL(url).href;
+    })) return true;
     const attrs = Object.fromEntries(items[0].getAttributes());
     attrs[attribute] = url;
     model.change(writer => {
@@ -128,8 +134,8 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
     });
     return true;
   }
-  const applyEditorTitle = (url, title) => webFrame.executeJavaScript(
-    "(" + titleInEditor.toString() + ")(" + JSON.stringify(url) + "," + JSON.stringify(title) + ")"
+  const applyEditorTitle = (url, title, display) => webFrame.executeJavaScript(
+    "(" + titleInEditor.toString() + ")(..." + JSON.stringify([url, title, display]) + ")"
   );
   const chrome = { runtime: {
     id: "teams-app",
