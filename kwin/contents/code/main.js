@@ -1,6 +1,6 @@
 // Teams-App: eigene Hilfsfenster der App an ihren Platz setzen. Unter Wayland darf ein Fenster das nicht selbst.
 // Der Fenstertitel sagt, was es ist:
-//   "Teams-Benachrichtigung"                        Karten (app/toast.html): unten rechts auf dem aktiven Bildschirm
+//   "Teams-Benachrichtigung Hinweis|Antwort"        Karten (app/toast.html): unten rechts auf dem aktiven Bildschirm
 //   "Teams-Anrufmonitor"                            Teams' eigener Anrufmonitor: nur im Vordergrund halten
 //   "Teams-Freigabeleiste <Ziel> - <BxH>"           Leiste oben mittig auf dem Bildschirm des Geteilten
 //   "Teams-Freigaberahmen <Ziel> <Seite> <BxH>"     eine Seite des roten Rahmens um das Geteilte
@@ -11,7 +11,7 @@
 // Größenänderung neu angelegt. Fenster, Tray und Tastenkürzel macht die App selbst (app/main.js).
 const TOAST = "Teams-Benachrichtigung", BAR = "Teams-Freigabeleiste", FRAME = "Teams-Freigaberahmen";
 const LINE = 5;                            // Rahmenbreite wie im Windows-Client
-let ours = [];                             // { w, born, prev }
+let ours = [];
 let lastNormal = workspace.activeWindow;   // letztes normales aktives Fenster
 function isOurs(w) { return ours.some(function (o) { return o.w === w; }); }
 function screenNamed(name) {
@@ -72,7 +72,7 @@ function adopt(w) {
         }
     }
     w.keepAbove = true; w.skipTaskbar = true; w.skipPager = true; w.skipSwitcher = true; w.onAllDesktops = true;
-    const o = { w: w, kind: kind, born: Date.now(), prev: lastNormal, n: 0, t0: 0 };
+    const o = { w: w, kind: kind, n: 0, t0: 0 };
     ours.push(o);
     function area() {
         if (kind == TOAST) return workspace.clientArea(KWin.PlacementArea, out, workspace.currentDesktop);
@@ -155,9 +155,15 @@ workspace.windowAdded.connect(function (w) {
 workspace.windowActivated.connect(function (w) {
     if (!w) return;
     const o = ours.find(function (x) { return x.w === w; });
-    if (!o) { lastNormal = w; return; }
-    if (o.kind != TOAST) { if (lastNormal) workspace.activeWindow = lastNormal; return; }   // Leiste und Rahmen nie
-    if (Date.now() - o.born < 1000 && o.prev && o.prev !== w) workspace.activeWindow = o.prev;
+    if (!o) {
+        // Unter Wayland kann windowActivated vor windowAdded eintreffen.
+        // Das neue Hilfsfenster darf den bisherigen Empfänger nicht ersetzen.
+        if (w.resourceClass == "teams-app" && [TOAST, BAR, FRAME].includes(w.caption.split(" ")[0])) return;
+        lastNormal = w;
+        return;
+    }
+    if (o.kind == TOAST && w.caption != TOAST + " Hinweis") return;
+    if (lastNormal && lastNormal !== w) workspace.activeWindow = lastNormal;
 });
 workspace.windowRemoved.connect(function (w) {
     if (w === lastNormal) lastNormal = null;

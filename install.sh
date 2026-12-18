@@ -40,26 +40,6 @@ mkdir -p ~/.local/share/kwin/scripts
 rm -rf ~/.local/share/kwin/scripts/teams-companion
 cp -r "$P/kwin" ~/.local/share/kwin/scripts/teams-companion
 kwriteconfig6 --file kwinrc --group Plugins --key teams-companionEnabled true
-kw() { kwriteconfig6 --file kwinrulesrc --group "$R" --key "$1" "$2"; }
-rule() {      # rule <Gruppe> <Beschreibung> <Titel-Regex>: Hilfsfenster der App, weitere Schlüssel danach mit kw
-  R=$1
-  kw Description "$2"
-  kw wmclass teams-app; kw wmclassmatch 1; kw wmclasscomplete false
-  kw title "$3"; kw titlematch 3
-  kw above true; kw aboverule 2
-  kw noborder true; kw noborderrule 2
-  kw skiptaskbar true; kw skiptaskbarrule 2
-  kw skippager true; kw skippagerrule 2
-  kw skipswitcher true; kw skipswitcherrule 2
-  kw desktops ""; kw desktopsrule 2
-  order=$(kreadconfig6 --file kwinrulesrc --group General --key Order)
-  case ",$order," in *",$R,"*) ;; *) order="${order:+$order,}$R";; esac
-  kwriteconfig6 --file kwinrulesrc --group General --key Order "$order"
-  kwriteconfig6 --file kwinrulesrc --group General --key count "$(echo "$order" | tr ',' '\n' | grep -c .)"
-}
-rule teams-toast "Teams-Benachrichtigungen" "^Teams-Benachrichtigung"
-kw fsplevel 4; kw fsplevelrule 2          # beim Erscheinen nie Fokus nehmen, per Klick aber schon (Antworten)
-rule teams-share "Teams-Freigabeleiste und -rahmen" "^Teams-Freigabe"
-kw acceptfocus false; kw acceptfocusrule 2    # nie Fokus; Klicks auf "Präsentation beenden" kommen trotzdem an
+"$P/bin/teams-kwin-rules"
 qdbus-qt6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript teams-companion >/dev/null 2>&1 || true   # neu laden
 qdbus-qt6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true

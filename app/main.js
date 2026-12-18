@@ -78,6 +78,8 @@ async function ssoHeader(url) {
 // Ein durchsichtiges Fenster für alle Karten. Platz unten rechts und "immer im Vordergrund" setzt das
 // KWin-Skript, unter Wayland darf ein Fenster das nicht selbst.
 const TOAST_W = 372;              // wie im Original: 360 Karte + 4 + 8 Rand
+// KWin erkennt am Titel, ob die Karte Tastatureingaben annehmen darf.
+const TOAST_IDLE = "Teams-Benachrichtigung Hinweis", TOAST_REPLY = "Teams-Benachrichtigung Antwort";
 const CALL_RE = /ruft (dich |sie )?an|is calling|calling you|eingehende[rn]? (anruf|video)|incoming (call|video)/i;
 const MEET_RE = /(hat|has) (die|eine|the|a) (besprechung|meeting) (gestartet|started)|(besprechung|meeting) (hat begonnen|has started|started|gestartet|beginnt|starts)|ist der besprechung beigetreten|joined the meeting|started (the |a )?meeting|meeting (is )?(starting|in progress)|click to join|zum beitreten|(besprechung|meeting) beitreten/i;
 const kindOf = (title, body) => CALL_RE.test(title + "\n" + body) ? "call"
@@ -106,6 +108,7 @@ function toastSend(m) {
     toastWin = new BrowserWindow({ width: TOAST_W, height: 150, show: false, frame: false, transparent: true,
       resizable: false, skipTaskbar: true, icon: ICON,
       webPreferences: { preload: path.join(__dirname, "toast-preload.js") } });
+    toastWin.on("blur", () => { if (toastWin && !toastWin.isDestroyed()) toastWin.setTitle(TOAST_IDLE); });
     toastWin.on("closed", () => { toastWin = null; });
     toastLoaded = toastWin.loadFile(path.join(__dirname, "toast.html"));
   }
@@ -136,7 +139,14 @@ ipcMain.on("toast", (e, m) => {
   if (m.type === "size") {
     if (!(m.h > 0)) return toastWin.hide();
     fit(toastWin, TOAST_W, Math.min(Math.ceil(m.h), 900));
-    if (!TEST && !toastWin.isVisible()) toastWin.showInactive();
+    if (!TEST && !toastWin.isVisible()) {
+      toastWin.setTitle(TOAST_IDLE);
+      toastWin.showInactive();
+    }
+  }
+  if (m.type === "reply-focus" && toastWin.isVisible()) {
+    toastWin.setTitle(TOAST_REPLY);
+    toastWin.focus();
   }
   if (m.type === "action") {
     const n = notifWc.get(m.id); notifWc.delete(m.id);

@@ -10,6 +10,7 @@ export XDG_CACHE_HOME="$tmp/cache" XDG_STATE_HOME="$tmp/state"
 unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR PULSE_SERVER
 mkdir -m700 "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME"
 mkdir -p "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d"
+../bin/teams-kwin-rules
 echo 'context.properties = { module.raop = false }' > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/99-local.conf"
 cat > "$tmp/bus.conf" <<'BUS'
 <busconfig>
@@ -39,6 +40,7 @@ fi
 echo "OK – KWin loaded the placement script"
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/message-actions.js"
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/notification-avatars.js"
+timeout 25s "$E" --ozone-platform=wayland --disable-gpu "$PWD/notification-focus.js"
 timeout 50s "$E" --ozone-platform=wayland --disable-gpu "$PWD/call-windows.js" --visible
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/paste.js"
 

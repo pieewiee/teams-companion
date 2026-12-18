@@ -9,6 +9,25 @@ function signal() {
     emit: (...args) => handlers.forEach(f => f(...args)), count: () => handlers.size };
 }
 const script = fs.readFileSync(path.join(__dirname, "../kwin/contents/code/main.js"), "utf8");
+// Wayland can signal activation before KWin has added the notification.
+// Simulate either order without the installed focus rule.
+for (const activatedFirst of [true, false]) {
+  const editor = { resourceClass: "editor" };
+  const workspace = { activeWindow: editor, windowAdded: signal(), windowRemoved: signal(), windowActivated: signal(),
+    clientArea: () => ({ x: 0, y: 0, width: 1400, height: 900 }) };
+  vm.runInNewContext(script, { workspace, KWin: { PlacementArea: 1 } });
+  const toast = { resourceClass: "teams-app", caption: "Teams-Benachrichtigung Hinweis",
+    captionChanged: signal(), frameGeometryChanged: signal(), frameGeometry: { width: 372, height: 150 } };
+  function activate() { workspace.activeWindow = toast; workspace.windowActivated.emit(toast); }
+  if (activatedFirst) activate();
+  workspace.windowAdded.emit(toast);
+  if (!activatedFirst) activate();
+  assert.equal(workspace.activeWindow, editor);
+  toast.caption = "Teams-Benachrichtigung Antwort";
+  toast.captionChanged.emit();
+  activate();
+  assert.equal(workspace.activeWindow, toast);
+}
 for (const remote of [true, false]) {
   const screen = { name: remote ? "Virtual-Remote Monitor" : "DP-1", geometry: { x: 0, y: 0, width: 1400, height: 900 } };
   const workspace = { activeScreen: screen, screens: [screen], windowAdded: signal(), windowRemoved: signal(),
