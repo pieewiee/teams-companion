@@ -110,6 +110,77 @@
     if (chat && !isPopout) { e.preventDefault(); e.stopPropagation(); popout(chat); }
   }, true);
 
+  // Teams puts message actions in a separate portal. Its zero-delay React
+  // mouseleave easily closes the toolbar on the way to a reaction. Only
+  // defer exits near the open toolbar, without covering links in other rows.
+  const MESSAGE = '[data-tid="chat-pane-message"][data-mid]';
+  const ACTIONS = '[data-tid="message-actions-container"]';
+  const HOVER_PART = MESSAGE + ", " + ACTIONS + ", [data-safe-zone]";
+  function toolbarFor(part) {
+    if (!part) return null;
+    if (part.matches(ACTIONS)) return part;
+    const bar = part.matches(MESSAGE) ? document.getElementById(part.dataset.mid + "-popover-surface")
+                                     : part.nextElementSibling;  // Fluent's SVG safe zone
+    return bar?.matches(ACTIONS) ? bar : null;
+  }
+  function nearBar(rect, e) {
+    return rect.width && rect.height && e.clientX >= rect.left - 24 && e.clientX <= rect.right + 24 &&
+      e.clientY >= rect.top - 16 && e.clientY <= rect.bottom + 16;
+  }
+
+  let pendingExit = null;
+  function finishExit(to = null) {
+    if (!pendingExit) return;
+    const { timer, from, bar, point } = pendingExit;
+    pendingExit = null;
+    clearTimeout(timer);
+    document.removeEventListener("mousemove", followExit, true);
+    if (!bar.isConnected || toolbarFor(to?.closest(HOVER_PART)) === bar) return;
+    // React derives both leave and enter from mouseout. Pass the current
+    // destination so a deliberate switch still activates the right row.
+    const source = from.isConnected ? from : bar;  // an icon may have been replaced
+    source.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, composed: true,
+      relatedTarget: to?.isConnected ? to : null, clientX: point.clientX, clientY: point.clientY }));
+  }
+  function followExit(e) {
+    if (!e.isTrusted) return;
+    pendingExit.point = e;
+    if (!nearBar(pendingExit.rect, e)) finishExit(e.target);
+  }
+  document.addEventListener("mouseout", e => {
+    if (!e.isTrusted) return;
+    const to = e.relatedTarget;
+    if (!to || e.buttons) { finishExit(); return; }
+    if (pendingExit && !pendingExit.bar.isConnected) finishExit();
+    if (pendingExit) {
+      // Crossing a sliver of the row above must not open a second toolbar.
+      const row = to.closest?.(MESSAGE);
+      if (row && !row.contains(e.target) && toolbarFor(row) !== pendingExit.bar) e.stopPropagation();
+      return;
+    }
+    const part = e.target.closest?.(HOVER_PART);
+    if (!part || part.contains(to)) return;
+    const bar = toolbarFor(part);
+    if (!bar || toolbarFor(to.closest?.(HOVER_PART)) === bar) return;
+    const rect = bar.getBoundingClientRect();
+    if (!nearBar(rect, e)) return;
+    e.stopPropagation();
+    const exit = { from: e.target, bar, rect, point: e, to };
+    exit.timer = setTimeout(() => finishExit(exit.to), 280);
+    pendingExit = exit;
+    document.addEventListener("mousemove", followExit, true);
+  }, true);
+  document.addEventListener("mouseover", e => {
+    if (!pendingExit || !e.isTrusted) return;
+    pendingExit.to = e.target;
+    const part = e.target.closest?.(HOVER_PART);
+    if (toolbarFor(part) === pendingExit.bar) finishExit(e.target);
+    else if (part?.matches(MESSAGE) && !part.contains(e.relatedTarget)) e.stopPropagation();
+  }, true);
+  for (const type of ["pointerdown", "keydown", "scroll", "blur"]) {
+    window.addEventListener(type, () => finishExit(), true);
+  }
+
   // --- Merken, für welchen Chat ein Menü geöffnet wird
   const remember = (e) => {
     const chat = chatIdOf(e.target);

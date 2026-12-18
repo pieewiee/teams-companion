@@ -4,6 +4,7 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 
 ## Features
 
+- Move from a chat message to its reactions and actions with a short grace period for small slips near the toolbar.
 - Open chats and calls in separate windows. Call windows close when you hang up.
 - Share a screen or window with a red border and a draggable presenter toolbar. Turn computer audio on or off at any point without restarting the share.
 - Reply to messages and handle incoming calls from desktop notifications. Extra windows suppress duplicate notification sounds.
@@ -68,7 +69,7 @@ Right-click the Teams tray icon to choose **Lautsprecher** (speaker) and **Mikro
 
 ## Local tests
 
-The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for clipboard and device tests. It also needs `kwin_wayland`, `dbus-run-session`, WirePlumber and `pacat`.
+The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for message hover, clipboard and device tests. It also needs `kwin_wayland`, `dbus-run-session`, WirePlumber and `pacat`.
 
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"

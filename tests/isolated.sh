@@ -37,6 +37,7 @@ if [ "$(qdbus-qt6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded 
   exit 1
 fi
 echo "OK – KWin loaded the placement script"
+timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/message-actions.js"
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/paste.js"
 
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
