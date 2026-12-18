@@ -7,7 +7,8 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 - Open chats and calls in separate windows. Call windows close when you hang up.
 - Share a screen or window with a red border and a draggable presenter toolbar. Turn computer audio on or off at any point without restarting the share.
 - Reply to messages and handle incoming calls from desktop notifications. Extra windows suppress duplicate notification sounds.
-- Paste a URL immediately. The app adds a clickable title only while the link and caret remain in place. It checks the clipboard first, then looks for an exact URL match in the default local Edge, Chrome, or Chromium history. It does not fetch the page. If no title is available, the URL stays visible.
+- Copy a selected URL with Ctrl + C or use **Link kopieren** to copy a clickable page title. **Linkadresse kopieren** copies just the address.
+- Paste a URL with Ctrl + V. The editor inserts the URL immediately and adds a title while the link and caret remain in place. Titles come from the clipboard or the default local Edge, Chrome, or Chromium history. An in-page anchor can match the underlying page. The full link target is preserved. The client never fetches the page and keeps the address visible if no title is available.
 - Open `msteams:` links and use an existing Microsoft Identity Broker for sign-in.
 
 ## Installation
@@ -71,6 +72,8 @@ ELECTRON_RUN_AS_NODE=1 "$E" tests/presenter-placement.js
 "$E" tests/share-sound.js
 ./tests/isolated.sh
 ```
+
+To test the serialized CKEditor message as well as native clipboard behavior, set `CKEDITOR_BUILD` to the absolute path of a local CKEditor 5 Classic browser build before running `./tests/isolated.sh`. The test has been verified with `@ckeditor/ckeditor5-build-classic` 41.4.2.
 
 ## Project layout
 

@@ -23,6 +23,14 @@ try {
   visit(path.join(home, ".var/app/com.google.Chrome/config/google-chrome"), title, 13400000000000000n);
   assert.equal(localTitle(link, home, config), title);
   assert.equal(localTitle(link.slice(0, -1), home, config), null);
+  const base = link.split("#")[0];
+  const db = new DatabaseSync(path.join(config, "microsoft-edge", "Default", "History"));
+  db.prepare("INSERT INTO urls VALUES(?,?,?)").run(base, "Article", 13500000000000000n);
+  db.close();
+  assert.equal(localTitle(link, home, config), title);
+  assert.equal(localTitle(base + "#section", home, config), "Article");
+  assert.equal(localTitle(base + "#/other", home, config), null);
+  assert.equal(localTitle(base.replace("q=1", "q=2") + "#section", home, config), null);
   assert.equal(titleText(link, link), null);
   const clip = linkFormats(link, title);
   assert.equal(clip["text/plain"], title);

@@ -49,6 +49,11 @@ app.whenReady().then(async () => {
   await run("box.innerHTML='';box.focus();true");
   await shortcut("V", ["control", "shift"]);
   assert.deepEqual(await run("[box.textContent,!!box.querySelector('a')]"), [url, false]);
+  await shortcut("A");
+  await shortcut("C");
+  assert.equal(await clipboard.readText(), label);
+  assert.deepEqual(await paste(), [label, url]);
+  await clipboard.writeText(url);
   // Force the asynchronous title lookup to finish after the next user action.
   const read = clipboard.readText.bind(clipboard);
   clipboard.readText = async () => { await sleep(350); return read(); };
@@ -78,14 +83,56 @@ app.whenReady().then(async () => {
   wc.emit("context-menu", {}, { linkURL: url, linkText: "Mein Link" });
   await items.find(t => t.label === "Link kopieren").click();
   await sleep(120);
-  assert.equal(await clipboard.readText(), "Mein Link");
-  assert.deepEqual(await paste(), ["Mein Link", url]);
+  assert.equal(await clipboard.readText(), label);
+  assert.deepEqual(await paste(), [label, url]);
+  wc.emit("context-menu", {}, { linkURL: url + "-unknown", linkText: "Mein Link" });
+  await items.find(t => t.label === "Link kopieren").click();
+  assert.deepEqual(await paste(), ["Mein Link", url + "-unknown"]);
+  wc.emit("context-menu", {}, { linkURL: url });
   await items.find(t => t.label === "Linkadresse kopieren").click();
   await sleep(120);
   assert.equal(await clipboard.readText(), url);
   Menu.prototype.popup = popup;
   await clipboard.write([new ClipboardItem({ "text/plain": url, "electron application/bookmark": { url, title: "Lesezeichen" } })]);
   assert.deepEqual(await paste(), ["Lesezeichen", url]);
+  if (process.env.CKEDITOR_BUILD) {
+    // Optional real CKEditor 5 classic build. Check the serialized message as
+    // well as the visible text, since a DOM-only change can be discarded.
+    await run(fs.readFileSync(process.env.CKEDITOR_BUILD, "utf8") + "\n;true");
+    await run(`(async () => {
+      const area = document.body.appendChild(document.createElement("div"));
+      window.ed = await ClassicEditor.create(area);
+      window.edit = ed.ui.getEditableElement();
+      edit.dataset.tid = "ckeditor";
+    })()`);
+    await clipboard.writeText(url);
+    for (const prefix of ["", "<p>Hello&nbsp;</p>"]) {
+      await run(`ed.setData(${JSON.stringify(prefix)}); ed.editing.view.focus();
+        ed.model.change(w => w.setSelection(ed.model.document.getRoot().getChild(0), "end")); true`);
+      await shortcut("V");
+      assert.deepEqual(await run("[edit.querySelector('a')?.textContent,edit.querySelector('a')?.href]"), [label, url]);
+      assert.equal(await run("ed.getData()"), '<p>' + (prefix ? "Hello " : "") +
+        '<a href="https://example.test/path?q=1&amp;b=2#hello">Projekt &lt;Q4&gt; &amp; Start</a></p>');
+    }
+    await clipboard.write([new ClipboardItem({
+      "text/plain": url, "text/html": '<a href="' + url + '">' + url + '</a>'
+    })]);
+    await run('ed.setData(""); ed.editing.view.focus(); true');
+    await shortcut("V");
+    assert.deepEqual(await run("[edit.querySelector('a')?.textContent,edit.querySelector('a')?.href]"), [label, url]);
+    await clipboard.writeText(url);
+    await run('ed.setData(""); ed.editing.view.focus(); true');
+    await shortcut("V", ["control", "shift"]);
+    assert.equal(await run("edit.textContent"), url);
+    await shortcut("A");
+    await shortcut("C");
+    assert.equal(await clipboard.readText(), label);
+    await run('ed.setData(""); ed.editing.view.focus(); true');
+    await shortcut("V");
+    assert.deepEqual(await run("[edit.querySelector('a')?.textContent,edit.querySelector('a')?.href]"), [label, url]);
+    await run("ed.destroy()");
+    console.log("OK – CKEditor 5 saved the titled link with the full target URL");
+  }
   console.log("OK – native paste, delayed title, focus, typing, input, context menu, HTML and bookmark");
   app.exit(0);
 }).catch(e => { console.error(e); app.exit(1); });

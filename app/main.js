@@ -525,7 +525,7 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
     else if (p.selectionText) t.push({ role: "copy" });
     if (isWeb(p.linkURL)) t.push({ type: "separator" },
       { label: "Link kopieren", click: () => {
-        const name = titleText(p.linkText, p.linkURL) || titleText(p.titleText, p.linkURL) || browserTitle(p.linkURL);
+        const name = browserTitle(p.linkURL) || titleText(p.titleText, p.linkURL) || titleText(p.linkText, p.linkURL);
         return clipboard.write([new ClipboardItem(linkFormats(p.linkURL, name))]);
       } },
       { label: "Linkadresse kopieren", click: () => clipboard.writeText(p.linkURL) },
@@ -649,6 +649,11 @@ function popout(p) {          // Chat oder Besprechung im eigenen Fenster
 }
 
 // ---------------------------------------------------------------- Nachrichten aus den Teams-Seiten (content.js)
+ipcMain.on("tc-copy-url", (event, url) => {
+  const valid = isMs(event.senderFrame?.url) && typeof url === "string" && url.length <= 8192 && isWeb(url);
+  event.returnValue = valid ? linkFormats(url, browserTitle(url)) : null;
+});
+
 ipcMain.handle("tc", async (e, msg) => {
   const wc = e.sender;
   if (!msg || !isMs(e.senderFrame ? e.senderFrame.url : "")) return;

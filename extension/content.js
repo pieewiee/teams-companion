@@ -204,15 +204,25 @@
     const after = before.cloneRange(), current = selection.getRangeAt(0);
     before.setEnd(current.startContainer, current.startOffset);
     after.setStart(current.endContainer, current.endOffset);
-    const prefix = before.toString(), expected = prefix + url + after.toString();
-    function enrich(name) {
+    // CKEditor renders non-breaking spaces and a zero-width caret filler
+    // around links. They are absent from its text model.
+    const normalized = text => text.replace(/\u2060{7}/g, "").replace(/\u00a0/g, " ");
+    const prefix = normalized(before.toString()), expected = prefix + url + normalized(after.toString());
+    async function enrich(name) {
       if (!name || name === url || name.length > 512 || seq !== pasteSequence ||
           !editor.isConnected || !editor.contains(document.activeElement) ||
-          editor.textContent !== expected || !selection.isCollapsed || !editor.contains(selection.focusNode)) return;
+          normalized(editor.textContent) !== expected || !selection.isCollapsed || !editor.contains(selection.focusNode)) return;
       const caret = document.createRange();
       caret.selectNodeContents(editor);
       caret.setEnd(selection.focusNode, selection.focusOffset);
-      if (caret.toString() !== prefix + url) return;
+      if (normalized(caret.toString()) !== prefix + url) return;
+      if (typeof applyEditorTitle === "function") {
+        try {
+          if (await applyEditorTitle(url, name)) return;
+        } catch { return; }
+        if (seq !== pasteSequence || !editor.contains(document.activeElement) ||
+            editor.textContent !== expected || !selection.isCollapsed || caret.toString() !== prefix + url) return;
+      }
       const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
       let offset = prefix.length;
       while (walker.nextNode()) {

@@ -32,6 +32,54 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
     localStorage.setItem("tmp.settings", JSON.stringify(cur));
   } catch {}
   webFrame.executeJavaScript((process.argv.includes("--tc-secondary") ? "window.__tcSecondary = true;\n" : "") + __HOOK__);          // Seitenkontext, vor den Skripten von Teams
+  // A native copy event only accepts clipboard formats during dispatch.
+  // Limit the synchronous local lookup to an explicit copy of one URL.
+  window.addEventListener("copy", e => {
+    if (!e.isTrusted || !e.clipboardData || document.activeElement?.matches("input,textarea")) return;
+    const selection = document.getSelection();
+    if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return;
+    const url = selection.toString().trim();
+    if (url.length > 8192 || !/^https?:\/\/\S+$/i.test(url) || !URL.canParse(url)) return;
+    const fragment = selection.getRangeAt(0).cloneContents();
+    if (fragment.querySelector("img,table,pre,code") || fragment.querySelectorAll("a[href]").length > 1) return;
+    const link = selection.anchorNode?.parentElement?.closest("a[href]") || fragment.querySelector("a[href]");
+    if (link && link.href !== new URL(url).href) return;
+    const formats = ipcRenderer.sendSync("tc-copy-url", url);
+    if (!formats?.["text/html"]) return;
+    for (const [type, value] of Object.entries(formats)) e.clipboardData.setData(type, value);
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+
+  // CKEditor owns a separate document model. Editing only the DOM can leave
+  // the outgoing message unchanged even if the draft briefly looks correct.
+  function titleInEditor(url, title) {
+    const editable = document.activeElement;
+    const editor = editable?.ckeditorInstance;
+    if (!editor?.model) return false;
+    const model = editor.model;
+    if (editor.isReadOnly || !model.document.selection.isCollapsed) return true;
+    const end = model.document.selection.getFirstPosition();
+    if (!end || end.offset < url.length) return true;
+    const start = end.getShiftedBy(-url.length);
+    const range = model.createRange(start, end);
+    const items = Array.from(range.getItems());
+    if (!items.length || items.some(item => !item.is("$textProxy")) ||
+        items.map(item => item.data).join("") !== url) return true;
+    if (!model.schema.checkAttributeInSelection(model.document.selection, "linkHref")) return true;
+    const attrs = Object.fromEntries(items[0].getAttributes());
+    attrs.linkHref = url;
+    model.change(writer => {
+      writer.remove(range);
+      writer.insertText(title, attrs, start);
+      writer.setSelection(start.getShiftedBy(title.length));
+      writer.removeSelectionAttribute("linkHref");
+    });
+    return true;
+  }
+  const applyEditorTitle = (url, title) => webFrame.executeJavaScript(
+    "(" + titleInEditor.toString() + ")(" + JSON.stringify(url) + "," + JSON.stringify(title) + ")"
+  );
   const chrome = { runtime: {
     id: "teams-app",
     lastError: undefined,

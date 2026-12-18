@@ -20,6 +20,10 @@ function localTitle(url, home, config) {
     path.join(home, ".var/app/com.microsoft.Edge/config/microsoft-edge"),
     path.join(config, "chromium")
   ];
+  // A browser can store the page without the in-page anchor. Keep the
+  // original URL (including its fragment and query) as the hyperlink.
+  const hash = href.indexOf("#");
+  const base = hash > 0 && !/^#(?:!|\/)/.test(href.slice(hash)) ? href.slice(0, hash) : null;
   let hit;
   for (const root of roots) {
     let db;
@@ -27,9 +31,16 @@ function localTitle(url, home, config) {
       const file = pathToFileURL(path.join(root, "Default", "History"));
       // Auch bei geöffnetem Browser weder Sperren noch Hilfsdateien anlegen.
       db = new (require("node:sqlite").DatabaseSync)(file.href + "?mode=ro&immutable=1", { readOnly: true });
-      const row = db.prepare("SELECT title, CAST(last_visit_time AS REAL) AS last_visit_time FROM urls WHERE url = ? LIMIT 1").get(href);
-      const title = titleText(row?.title, url);
-      if (title && (!hit || row.last_visit_time > hit.time)) hit = { title, time: row.last_visit_time };
+      const find = db.prepare("SELECT title, CAST(last_visit_time AS REAL) AS last_visit_time FROM urls WHERE url = ? LIMIT 1");
+      for (const key of base ? [href, base] : [href]) {
+        const row = find.get(key);
+        const title = titleText(row?.title, url);
+        if (!title) continue;
+        const exact = key === href;
+        if (!hit || (exact && !hit.exact) || (exact === hit.exact && row.last_visit_time > hit.time))
+          hit = { title, time: row.last_visit_time, exact };
+        break;
+      }
     } catch { /* Kein Profil, nicht lesbar oder gerade im Umbau. */ }
     finally { db?.close(); }
   }
