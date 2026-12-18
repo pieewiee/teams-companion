@@ -31,7 +31,54 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
     for (const [cat, v] of Object.entries(want)) cur[cat] = Object.assign({}, cur[cat], v);
     localStorage.setItem("tmp.settings", JSON.stringify(cur));
   } catch {}
-  webFrame.executeJavaScript((process.argv.includes("--tc-secondary") ? "window.__tcSecondary = true;\n" : "") + __HOOK__);          // Seitenkontext, vor den Skripten von Teams
+  // Edge on Linux often supplies just text/plain. Teams can shorten that
+  // text during the paste itself. Insert known titles as a single model edit
+  // before Teams has an opportunity to turn the URL into a shortened label.
+  function installLinkPaste() {
+    window.addEventListener("tc-insert-titled-link", e => {
+      if (!e.cancelable || e.target !== document.activeElement) return;
+      const editor = e.target.ckeditorInstance;
+      if (!editor?.model || editor.isReadOnly) return;
+      const { url, title } = JSON.parse(e.detail);
+      if (!/^https?:\/\/\S+$/i.test(url) || !title || title.length > 512) return;
+      const model = editor.model, selection = model.document.selection;
+      const key = ["href", "linkHref"].find(name => model.schema.checkAttributeInSelection(selection, name));
+      if (!key) return;
+      model.change(writer => {
+        const attrs = Object.fromEntries(selection.getAttributes());
+        attrs[key] = url;
+        const inserted = model.insertContent(writer.createText(title, attrs));
+        if (!inserted || inserted.isCollapsed) return;
+        e.preventDefault(); // acknowledge successful insertion to the isolated preload
+        writer.removeSelectionAttribute(key);
+      });
+    }, true);
+  }
+  let pastePlain = false;
+  window.addEventListener("keydown", e => {
+    pastePlain = e.shiftKey && ((e.ctrlKey || e.metaKey) && e.code === "KeyV" || e.key === "Insert");
+  }, true);
+  for (const event of ["keyup", "blur"]) window.addEventListener(event, () => { pastePlain = false; });
+  window.addEventListener("paste", e => {
+    const data = e.clipboardData;
+    if (!e.isTrusted || e.defaultPrevented || pastePlain || !data || data.files.length ||
+        data.getData("text/html") || data.getData("text/x-moz-url")) return;
+    const editor = e.target.closest?.(':is([data-tid="ckeditor"],.ck-editor__editable)[contenteditable="true"]');
+    if (!editor || editor !== document.activeElement) return;
+    const url = data.getData("text/plain");
+    if (url.length > 8192 || !/^https?:\/\/\S+$/i.test(url) || !URL.canParse(url)) return;
+    const formats = ipcRenderer.sendSync("tc-copy-url", url);
+    if (!formats?.["text/html"]) return;
+    // The title is local. No network request or clipboard write occurs here.
+    const request = new CustomEvent("tc-insert-titled-link", {
+      cancelable: true, detail: JSON.stringify({ url, title: formats["text/plain"] })
+    });
+    if (editor.dispatchEvent(request)) return; // unavailable editor: keep the original paste
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  webFrame.executeJavaScript((process.argv.includes("--tc-secondary") ? "window.__tcSecondary = true;\n" : "") +
+    "(" + installLinkPaste.toString() + ")();\n" + __HOOK__);
   // A native copy event only accepts clipboard formats during dispatch.
   // Limit the synchronous local lookup to an explicit copy of one URL.
   window.addEventListener("copy", e => {

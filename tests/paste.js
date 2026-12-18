@@ -162,8 +162,23 @@ app.whenReady().then(async () => {
       true
     `);
     assert.equal(await run('ed.model.schema.checkAttributeInSelection(ed.model.document.selection, "linkHref")'), false);
+    // Teams can replace a pasted URL with a shortened label immediately.
+    // Once that happens a later exact-text match cannot recover the input.
+    await run(`
+      window.rawPastes = 0;
+      edit.addEventListener("paste", e => {
+        if (e.clipboardData.getData("text/plain") !== ${JSON.stringify(url)}) return;
+        window.rawPastes++;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        ed.model.change(w => ed.model.insertContent(w.createText("https://example.test/…")));
+      }, true);
+      true
+    `);
     await clipboard.writeText(url);
     await shortcut("V");
+    assert.equal(await run("rawPastes"), 0);
+    assert.equal(await clipboard.readText(), url);
     assert.equal(await run("ed.getData()"), '<p>Text <a href="https://example.test/path?q=1&amp;b=2#hello">Projekt &lt;Q4&gt; &amp; Start</a></p>');
     assert.equal(await run('ed.model.document.selection.hasAttribute("href")'), false);
     console.log("OK – Teams href schema, title, query, fragment and caret");
