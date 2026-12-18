@@ -29,7 +29,7 @@ function findWindow(app, size) {
     let best = null, bestD = 1e9;
     for (let i = order.length - 1; i >= 0; i--) {          // von oben nach unten: bei Gleichstand gewinnt das oberste
         const w = order[i];
-        if (w.desktopFileName != app || !w.normalWindow || isOurs(w)) continue;
+        if ((w.desktopFileName || w.resourceClass) != app || !w.normalWindow || isOurs(w)) continue;
         if (w.resourceClass == "teams-app" && /^Teams-(Freigabe|Benachrichtigung|Anrufmonitor)/.test(w.caption)) continue;
         const g = w.frameGeometry;
         const d = want[0] > 0 ? Math.abs(g.width - want[0]) + Math.abs(g.height - want[1]) : 0;
@@ -40,10 +40,32 @@ function findWindow(app, size) {
 function target(kind, side, g, f) {        // g: Bildschirm bzw. Fläche des Geteilten, f: jetzige Lage des Hilfsfensters
     if (kind == TOAST) return { x: g.x + g.width - f.width, y: g.y + g.height - f.height, width: f.width, height: f.height };
     if (kind == BAR) return { x: Math.round(g.x + (g.width - f.width) / 2), y: g.y + 8, width: f.width, height: f.height };
-    if (side == "top") return { x: g.x, y: g.y, width: g.width, height: LINE };
-    if (side == "bottom") return { x: g.x, y: g.y + g.height - LINE, width: g.width, height: LINE };
-    if (side == "left") return { x: g.x, y: g.y + LINE, width: LINE, height: g.height - 2 * LINE };
-    return { x: g.x + g.width - LINE, y: g.y + LINE, width: LINE, height: g.height - 2 * LINE };
+    // Bei 125 % sind 5 logische Pixel nach der Rundung in Wayland z. B. 4,8.
+    // Außenkante an der tatsächlichen Dicke ausrichten und die Ecken überlappen.
+    const horizontal = side == "top" || side == "bottom";
+    function thickness(size) { return Math.abs(size - LINE) <= 0.5 ? size : LINE; }
+    const width = horizontal ? Math.round(g.width) : thickness(f.width);
+    const height = horizontal ? thickness(f.height) : Math.round(g.height);
+    return { x: side == "right" ? g.x + g.width - width : g.x,
+             y: side == "bottom" ? g.y + g.height - height : g.y,
+             width: width, height: height };
+}
+function sameRect(f, t) {
+    return Math.abs(f.x - t.x) < 0.001 && Math.abs(f.y - t.y) < 0.001 &&
+        Math.round(f.width) == Math.round(t.width) && Math.round(f.height) == Math.round(t.height);
+}
+function stackAbove(o, lower) {
+    if (o.lower === lower || typeof workspace.constrain !== "function" || typeof workspace.unconstrain !== "function") return;
+    if (o.lower) workspace.unconstrain(o.lower, o.w);
+    if (lower) workspace.constrain(lower, o.w);
+    o.lower = lower;
+}
+// Aktive Vollbildfenster liegen in KWin sogar über "Immer im Vordergrund".
+// Auf einem geteilten Bildschirm dem aktiven Programm folgen, auch wenn
+// es erst danach in den Vollbildmodus wechselt. Einzelrahmen bleiben am Ziel.
+function screenLayers(active) {
+    if (!active || !active.normalWindow || isOurs(active)) return;
+    for (const o of ours) if (o.screen && o.screen === active.output) stackAbove(o, active);
 }
 function adopt(w) {
     if (w.resourceClass != "teams-app" || isOurs(w)) return;
@@ -71,17 +93,29 @@ function adopt(w) {
             else if (kind == FRAME) { w.closeWindow(); return; }     // Ziel unbekannt: kein Rahmen
         }
     }
-    w.keepAbove = true; w.skipTaskbar = true; w.skipPager = true; w.skipSwitcher = true; w.onAllDesktops = true;
-    const o = { w: w, kind: kind, n: 0, t0: 0 };
+    const windowFrame = kind == FRAME && !!win;
+    w.skipTaskbar = true; w.skipPager = true; w.skipSwitcher = true;
+    if (kind == FRAME) w.skipsCloseAnimation = true;
+    if (windowFrame) {
+        // KWin sortiert zuerst nach Ebenen und hebt den Streifen dann genau
+        // bis über das Ziel an. Alles darüber verdeckt Fenster und Rahmen gemeinsam.
+        w.keepAbove = false;
+        w.keepBelow = true;
+        if (!w.keepBelow || w.keepAbove || typeof workspace.constrain !== "function" || typeof workspace.unconstrain !== "function") {
+            w.closeWindow(); return;
+        }
+    } else {
+        w.keepAbove = true; w.onAllDesktops = true;
+    }
+    const o = { w: w, kind: kind, target: windowFrame ? win : null, screen: !win && kind != TOAST ? out : null, n: 0, t0: 0 };
     ours.push(o);
+    if (win) stackAbove(o, win);
+    else if (o.screen) screenLayers(workspace.activeWindow);
     function area() {
         if (kind == TOAST) return workspace.clientArea(KWin.PlacementArea, out, workspace.currentDesktop);
         if (!win) return out.geometry;
-        if (kind == BAR) return win.output.geometry;
-        const g = win.frameGeometry, s = win.output.geometry;    // Rahmen außen um das Fenster, aber nie über den Bildschirmrand
-        const x1 = Math.max(g.x - LINE, s.x), y1 = Math.max(g.y - LINE, s.y);
-        const x2 = Math.min(g.x + g.width + LINE, s.x + s.width), y2 = Math.min(g.y + g.height + LINE, s.y + s.height);
-        return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+        // Innen bündig, auch über zwei Ausgänge hinweg. KWin schneidet selbst ab.
+        return kind == BAR ? win.output.geometry : win.frameGeometry;
     }
     // Beim Ein- und Ausklappen bleibt der Mittelpunkt erhalten. Bei RDP-Vollbild
     // muss die gesamte Leiste immer innerhalb der 80 ausgesparten Pixel bleiben.
@@ -97,9 +131,11 @@ function adopt(w) {
             t.x = Math.round(g.x + Math.max(0, Math.min(g.width - t.width, center - t.width / 2)));
             t.y = Math.round(g.y + (topOnly ? 8 : Math.max(0, Math.min(g.height - 68, offsetY))));
         }
-        if (f.x == t.x && f.y == t.y && f.width == t.width && f.height == t.height) return;
+        if (sameRect(f, t)) return;
         const now = Date.now();                 // Notbremse, falls ein Fenster die Größe nicht annimmt
-        if (now - o.t0 > 2000) { o.t0 = now; o.n = 0; }
+        // Echte Bewegungen können weit mehr als 60 Änderungen pro Sekunde auslösen.
+        if (now - o.t0 > 2000 || !o.last || !sameRect(o.last, t)) { o.t0 = now; o.n = 0; }
+        o.last = t;
         if (kind != BAR && ++o.n > 60) return;
         w.frameGeometry = t;
     }
@@ -120,10 +156,10 @@ function adopt(w) {
             if (ours.indexOf(o) === -1) return;
             const updated = w.caption.split(" ");
             if (updated[1] !== p[1] || updated[4] !== p[4] && (updated[4] === "rdp" || p[4] === "rdp")) {
-                release();
+                o.release();
+                stackAbove(o, null);
                 w.captionChanged.disconnect(onCaption);
                 w.frameGeometryChanged.disconnect(place);
-                if (win) { try { win.frameGeometryChanged.disconnect(place); } catch (e) {} }
                 ours = ours.filter(function (item) { return item !== o; });
                 adopt(w);
                 return;
@@ -134,14 +170,30 @@ function adopt(w) {
             drag = { x: cursor.x - f.x, y: cursor.y - f.y };
             workspace.cursorPosChanged.connect(follow);
         });
-        o.release = release;
+        o.release = function () {
+            release();
+            if (win) { try { win.frameGeometryChanged.disconnect(place); } catch (e) {} }
+        };
     }
     w.frameGeometryChanged.connect(place);
     if (win) {
         win.frameGeometryChanged.connect(place);
-        if (kind == FRAME) {
-            w.minimized = win.minimized;
-            win.minimizedChanged.connect(function () { if (isOurs(w)) w.minimized = win.minimized; });
+        if (windowFrame) {
+            function visibility() {
+                w.desktops = win.desktops;
+                w.activities = win.activities;
+                w.minimized = win.minimized;
+            }
+            visibility();
+            win.desktopsChanged.connect(visibility);
+            win.activitiesChanged.connect(visibility);
+            win.minimizedChanged.connect(visibility);
+            o.release = function () {
+                win.frameGeometryChanged.disconnect(place);
+                win.desktopsChanged.disconnect(visibility);
+                win.activitiesChanged.disconnect(visibility);
+                win.minimizedChanged.disconnect(visibility);
+            };
         }
     }
     if (workspace.activeWindow === w && lastNormal) workspace.activeWindow = lastNormal;
@@ -160,6 +212,7 @@ workspace.windowActivated.connect(function (w) {
         // Das neue Hilfsfenster darf den bisherigen Empfänger nicht ersetzen.
         if (w.resourceClass == "teams-app" && [TOAST, BAR, FRAME].includes(w.caption.split(" ")[0])) return;
         lastNormal = w;
+        screenLayers(w);
         return;
     }
     if (o.kind == TOAST && w.caption != TOAST + " Hinweis") return;
@@ -167,6 +220,10 @@ workspace.windowActivated.connect(function (w) {
 });
 workspace.windowRemoved.connect(function (w) {
     if (w === lastNormal) lastNormal = null;
-    for (const o of ours) if (o.w === w && o.release) o.release();
-    ours = ours.filter(function (o) { return o.w !== w; });
+    for (const o of ours) {
+        if (o.w === w || o.lower === w) stackAbove(o, null);
+        if ((o.w === w || o.target === w) && o.release) o.release();
+        if (o.target === w) o.w.closeWindow();
+    }
+    ours = ours.filter(function (o) { return o.w !== w && o.target !== w; });
 });

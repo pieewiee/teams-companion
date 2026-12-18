@@ -2,7 +2,7 @@
 // versucht sonst, einen Audiotreiber zu installieren, den es hier nicht gibt.
 (() => {
   if (window.__tcSound) return;
-  const button = '#share-system-audio-button,[data-tid="share-system-audio-button"],[data-track-module-name="shareSystemAudioButton"]';
+  const button = '#share-system-audio-button,[data-tid="share-system-audio-button"],[data-track-module-name="shareSystemAudioButton" i]';
   const toggle = '#system-audio-checkbox-id,[data-tid="system-audio-checkbox"],label[for="system-audio-checkbox-id"]';
   let state = null, toolbar = false, preference = null;
   const control = el => el.control || el.querySelector('input,[role="switch"]') || el;
@@ -14,14 +14,30 @@
     const hint = state?.busy ? "Computerton wird verbunden …" : state?.error ? "Computerton nicht verfügbar – erneut versuchen"
       : !state?.enabled ? "Computerton ist nicht verfügbar"
       : state?.appSelected ? (state.appId ? "Anwendungston ausschalten" : "Anwendungston einschalten") : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)";
-    for (const b of document.querySelectorAll(button)) {
+    const own = toolbar && document.querySelector("[data-tc-sound-toggle]");
+    for (const b of document.querySelectorAll(button + ",[data-tc-sound-toggle]")) {
       if (!state && !toolbar) continue;
+      // Teams kann seinen Schalter beim Start ohne Ton sperren oder einen
+      // Neustart verlangen. Im Popup übernimmt die lokale Leiste diesen Platz.
+      if (own && b !== own) {
+        b.style.setProperty("display", "none", "important");
+        b.removeAttribute("data-tc-sound");
+        continue;
+      }
       set(b, "data-tc-sound", state?.enabled ? "ready" : "waiting");
       set(b, "aria-pressed", on);
       set(b, "aria-busy", !!state?.busy);
       set(b, "aria-disabled", !state?.enabled);
       set(b, "aria-label", hint);
       set(b, "title", hint);
+      if (b === own) {
+        b.disabled = !state?.enabled;
+        const label = state?.busy ? "Verbinden …" : state?.error ? "Erneut versuchen" :
+          (state?.appSelected ? "App-Ton" : "Sound") + (on ? " an" : " aus");
+        const text = b.querySelector("span");
+        if (text.textContent !== label) text.textContent = label;
+        b.querySelector("path:last-child").style.display = on ? "none" : "";
+      }
       // Teams kennt den Zustand des lokalen Loopbacks nicht. Auch die sichtbare
       // Statusangabe im Original ändern, ohne Icon oder Tastenkürzel zu ersetzen.
       const nodes = document.createTreeWalker(b, NodeFilter.SHOW_TEXT);
@@ -49,6 +65,7 @@
     set(box, "data-checked", checked);
   }
   window.__tcSound = {
+    paint,
     sync(next, panel = false) { state = next; toolbar = panel; preference = null; paint(); },
     takePreference() {
       const selected = !!preference && preference.until > Date.now();
@@ -58,11 +75,11 @@
   };
   window.addEventListener("click", e => {
     const el = e.target.closest?.(toggle);
-    const b = e.target.closest?.(button);
+    const b = e.target.closest?.(button + ",[data-tc-sound-toggle]");
     if (!el && !b) return;
     e.preventDefault();
     e.stopImmediatePropagation();
-    if (!state && el && !toolbar) {
+    if (e.isTrusted && !state && el && !toolbar) {
       const box = control(el);
       if (!box.disabled && box.getAttribute("aria-disabled") !== "true")
         preference = preference?.box === box ? null : { box, until: Date.now() + 30000 };

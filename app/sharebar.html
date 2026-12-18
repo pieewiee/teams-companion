@@ -27,6 +27,7 @@
   #grip { display: grid; width: 42px; min-width: 42px; height: 100%; color: var(--muted); cursor: grab; touch-action: none }
   #grip:active { cursor: grabbing }
   #pin { min-width: 40px; height: 44px; padding: 6px }
+  #sound { min-width: 92px }
   .divider { width: 1px; background: var(--line); height: 30px; margin: 0 5px }
   #stop { height: 38px; padding: 0 13px; display: flex; align-items: center;
     color: var(--stop); border: 1px solid var(--line); font-size: 14px; font-weight: 600; margin: 0 5px }
@@ -85,7 +86,7 @@ bar.onpointermove = e => { if (!e.buttons && bar.classList.contains("small") && 
 bar.onmouseleave = idle;
 bar.onclick = e => {
   const b = e.target.closest("button");
-  if (!b || b.disabled || b.id === "grip") return;
+  if (!b || b.disabled || b.id === "grip" || (b.id === "sound" && !e.isTrusted)) return;
   if (b === pin) {
     pinned = !pinned;
     pin.setAttribute("aria-pressed", pinned);
@@ -105,7 +106,7 @@ tc.on(m => {
     if (item?.on == null) b.removeAttribute("aria-pressed");
     else b.setAttribute("aria-pressed", !!item.on);
     if (id === "sound") b.querySelector("span").textContent = item?.busy ? "Verbinden …" :
-      item?.error ? "Erneut versuchen" : item?.appSelected ? (item.appId ? "App-Ton an" : "App-Ton aus") : item?.on ? "Sound an" : "Sound";
+      item?.error ? "Erneut versuchen" : item?.appSelected ? (item.appId ? "App-Ton an" : "App-Ton aus") : item?.on ? "Sound an" : "Sound aus";
     if (id === "pause") b.querySelector("span").textContent = item?.on ? "Fortsetzen" : "Pause";
   }
   size();

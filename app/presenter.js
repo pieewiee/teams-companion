@@ -11,7 +11,10 @@
   if (!local) {
     // Teams verwendet im Web teilweise nur data-tid. Die umgebenden data-testid fehlen dann.
     panel = anchor.closest('[data-testid="presenter-toolbar-renderer-expanded-inner"],[data-testid="presenter-toolbar-renderer-minimized"]') || panel;
-    if (!panel || panel === document.body || !anchor.getBoundingClientRect().width) return null;
+    if (!panel || panel === document.body) return null;
+    // Nach dem Ersetzen des letzten Teams-Knopfs kann der Wrapper leer sein.
+    // Beim Quellenwechsel bleibt dann allein die lokale Gruppe messbar.
+    if (!anchor.getBoundingClientRect().width && !panel.querySelector("[data-tc-tools]")?.getBoundingClientRect().width) return null;
     if (!panel.hasAttribute("data-tc-panel")) {
       panel.setAttribute("data-tc-panel", "");
       const originalGrip = panel.querySelector('[data-testid="presenter-toolbar-draggable-area"]') ||
@@ -61,12 +64,15 @@
     for (const [action, label, icon] of [
       ["switch", "Wechseln", "M3 4h18v13H3z M9 21h6M12 17v4M7 10h10l-3-3M17 11H7l3 3"],
       ["preview", "Vorschau", "M2 12Q12 -3 22 12Q12 27 2 12ZM9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"],
+      ["sound", "Sound aus", "M3 9h4l6-5v16l-6-5H3zM16 8q4 4 0 8M19 5q6 7 0 14"],
       ["audio", "Tonquelle", "M4 10v4M8 5v14M12 2v20M16 7v10M20 9v6"]
     ]) {
+      if (local && action === "sound") continue; // sharebar.html hat bereits einen Schalter
       const b = document.createElement("button");
       b.type = "button";
-      b.dataset.tcTool = action;
-      b.title = action === "audio" ? "Ton einer Anwendung oder gesamten Computerton teilen" :
+      if (action === "sound") b.dataset.tcSoundToggle = "";
+      else b.dataset.tcTool = action;
+      b.title = action === "sound" ? "Computerton einschalten" : action === "audio" ? "Ton einer Anwendung oder gesamten Computerton teilen" :
         action === "preview" ? "Live-Vorschau ein- oder ausblenden" : "Fenster oder Bildschirm wechseln";
       b.setAttribute("aria-label", b.title);
       b.style.cssText = "cursor:pointer;display:grid;place-items:center;align-content:center;gap:3px;border:0;border-radius:6px;padding:0 6px;min-width:60px;height:54px;color:inherit;background:transparent;font:12px/16px system-ui";
@@ -79,6 +85,12 @@
         svg.setAttribute(key, value);
       path.setAttribute("d", icon);
       svg.appendChild(path);
+      if (action === "sound") {
+        const slash = document.createElementNS(ns, "path");
+        slash.setAttribute("d", "M2 2l20 20");
+        svg.appendChild(slash);
+        b.style.minWidth = "84px";
+      }
       const text = document.createElement("span");
       text.textContent = label;
       b.append(svg, text);
@@ -99,7 +111,10 @@
       group.appendChild(b);
     }
     if (local) panel.insertBefore(group, document.getElementById("stop"));
-    else panel.appendChild(group);
+    else {
+      panel.appendChild(group);
+      window.__tcSound.paint();
+    }
   }
   if (!window.__tcGripInstalled) {
     window.__tcGripInstalled = true;

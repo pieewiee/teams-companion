@@ -49,13 +49,16 @@ Use **Ctrl + Shift + V** to paste plain text without a lookup. To disable online
 
 ## Screen sharing and privacy
 
-The expanded toolbar has three extra controls.
+When you share a window, the red border follows its inside edge. Other windows cover the border wherever they cover the shared window. Sharing an entire display keeps the border at the display edges. Window borders need KWin's stacking constraints (Plasma 6.5 or later) and capture exclusion. If KWin cannot safely position the border, the toolbar remains available.
 
+The expanded toolbar has these controls.
+
+- **Sound aus / Sound an** toggles the selected sound source without restarting the presentation.
 - **Wechseln** switches between a screen and a window while keeping the outgoing video track and audio selection. The last frame stays visible during selection. Cancel to continue with the original source.
 - **Vorschau** shows a small local preview of the outgoing image before video encoding. Click again to hide it.
 - **Tonquelle** shares one active playback stream or the whole system output. Start playback first to make an application appear. Choosing a source turns its sound on immediately. Muting and unmuting retains the selected stream for the current share. If it disappears, choose another stream.
 
-**Sound defaults to the entire system output** when no application has been selected. Even a single-window share can then include audio from other apps. With sound off, the outgoing audio track carries silence.
+**Sound starts muted** unless you explicitly include it in the picker. The client prepares a local loopback stream at the start, so the desktop may show an audio capture indicator. While muted the input is disabled and disconnected, and Teams receives silence. Turning on sound shares the entire system output, including other apps during a window share, unless you select an individual application. A new presentation starts with a fresh selection.
 
 During a presentation, the client hides its notification cards and requests Do Not Disturb from Plasma. It releases its own request when sharing ends. Plasma exceptions can still apply.
 
@@ -71,7 +74,7 @@ Right-click the Teams tray icon to choose **Lautsprecher** (speaker) and **Mikro
 
 ## Local tests
 
-The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for message hover, notifications, call window visibility and focus, clipboard and device tests. It also needs `kwin_wayland`, `kdialog`, `dbus-run-session`, WirePlumber and `pacat`.
+The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for message hover, notifications, call window visibility and focus, clipboard and device tests. It also checks overlapping windows, mouse input through the red border, and sound on a cloned track using a synthetic tone. It needs `kwin_wayland`, `kdialog`, `dbus-run-session`, WirePlumber and `pacat`.
 
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"

@@ -390,10 +390,10 @@
     return output;
   }
   const MD = window.MediaDevices && MediaDevices.prototype, origGDM = MD && MD.getDisplayMedia;
-  // Teams kopiert die Spuren beim Start. Eine feste Web-Audio-Ausgabe bedient
-  // auch diese Kopien. Ohne Freigabe des Tons ist gar keine Quelle verbunden.
+  // Teams kopiert die Spuren beim Start. Die Kopien bekommen durchgehend
+  // dieselbe Web-Audio-Ausgabe, niemals die lokale Loopback-Spur.
   const startAudioBlock = window.AudioBufferSourceNode?.prototype.start;
-  function prepareSystemAudio(stream) {
+  function prepareSystemAudio(stream, initial, plan) {
     const context = new AudioContext({ sampleRate: 48000 });
     const output = context.createMediaStreamDestination();
     // Continue sending actual zero samples when muted so a remote decoder
@@ -402,25 +402,30 @@
     silence.offset.value = 0;
     silence.connect(output);
     silence.start();
-    const initial = stream.getAudioTracks()[0];
     let input = null, node = null, closed = false, busy = false, error = false;
     function disconnect() {
       appId = null;
+      if (input) input.enabled = false;
+      if (!plan.key) { input?.stop(); input = null; }
       node?.disconnect();
       node = null;
-      input?.stop();
-      input = null;
     }
-    function connect(track) {
-      node = context.createMediaStreamSource(new MediaStream([track]));
-      node.connect(output);
+    function reserve(track) {
+      track.enabled = false;
       input = track;
       track.addEventListener("ended", () => {
         if (input !== track) return;
+        input = null;
+        if (appSelected || closed) return;
+        error = !!node;
         disconnect();
-        error = true;
         updatePresenter();
       }, { once: true });
+    }
+    function connect() {
+      node = context.createMediaStreamSource(new MediaStream([input]));
+      node.connect(output);
+      input.enabled = true;
     }
     // PCM from the chosen PulseAudio playback stream. Schedule short blocks
     // with limited lookahead. Disconnect the gain node immediately on mute.
@@ -459,33 +464,39 @@
       startAudioBlock.call(block, playAt);
       playAt += buffer.duration;
     }
-    async function toggle() {
-      if (closed || busy) return;
+    async function toggle(key) {
+      if (closed || busy || (plan.key && key !== plan.key)) return;
       error = false;
-      if (input || appId) {
+      if (node) {
         disconnect();
         updatePresenter();
         return;
       }
+      if (appSelected) return; // main.js öffnet nur die zuvor gewählte Anwendung.
       busy = true;
       updatePresenter();
       let extra;
       try {
-        extra = await origGDM.call(navigator.mediaDevices, {
-          video: true, systemAudio: "include",
-          audio: { autoGainControl: false, noiseSuppression: false, echoCancellation: true, restrictOwnAudio: true }
-        });
-        for (const t of extra.getVideoTracks()) t.stop();
-        const track = extra.getAudioTracks()[0];
-        if (closed || !track || track.readyState !== "live") return;
+        if (!input || input.readyState !== "live") {
+          // Nur falls die ursprüngliche Quelle fehlt oder getrennt wurde.
+          extra = await origGDM.call(navigator.mediaDevices, {
+            video: true, systemAudio: "include",
+            audio: { autoGainControl: false, noiseSuppression: false, echoCancellation: true, restrictOwnAudio: true }
+          });
+          for (const t of extra.getVideoTracks()) t.stop();
+          const track = extra.getAudioTracks()[0];
+          if (closed || !track || track.readyState !== "live") return;
+          reserve(track);
+        }
         await context.resume();
-        if (!closed) connect(track);
+        if (!closed && input) connect();
       } catch {
+        disconnect();
         if (!closed) diag("Computerton nicht verfügbar");
       } finally {
         for (const t of extra?.getTracks() || []) if (t !== input) t.stop();
         busy = false;
-        error = !input;
+        error = !node;
         if (!closed) updatePresenter();
       }
     }
@@ -493,6 +504,8 @@
       if (closed) return;
       closed = true;
       disconnect();
+      input?.stop();
+      input = null;
       window.removeEventListener("message", samples);
       if (window.__tcSound.toggle === toggle) {
         delete window.__tcSound.toggle;
@@ -502,9 +515,11 @@
       context.close().catch(() => {});
     }
     try {
-      if (initial) connect(initial);
+      if (initial) {
+        reserve(initial);
+        if (plan.on) connect();
+      }
       stream.addTrack(output.stream.getAudioTracks()[0]);
-      if (initial) stream.removeTrack(initial);
       window.__tcSound.toggle = toggle;
       window.__tcSound.application = application;
       window.addEventListener("message", samples);
@@ -512,8 +527,8 @@
     return {
       close,
       state() {
-        const on = !!(input || appId) && !closed;
-        return { enabled: !busy && !closed, on, busy, error, appId, appSelected,
+        const on = !!node && !closed;
+        return { enabled: !busy && !closed, prepared: input?.readyState === "live", on, busy, error, appId, appSelected,
           title: busy ? "Computerton wird verbunden …" : error ? "Computerton nicht verfügbar – erneut versuchen"
             : appSelected ? (appId ? "Anwendungston ausschalten" : "Anwendungston einschalten") : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)" };
       }
@@ -521,9 +536,17 @@
   }
   if (origGDM) MD.getDisplayMedia = function () {
     let args = arguments;
-    if (window.__tcSound) {
-      // Nur in der Electron-App: auch bei einer reinen Videoanfrage die Option
-      // anbieten. main.js gibt Loopback nur auf ausdrückliche Auswahl frei.
+    const managed = window.__tcSound;
+    const plan = {};
+    function prepare(key, on) {
+      if (shared.length || plan.key || !key) return false;
+      plan.key = key;
+      plan.on = on === true;
+      return true;
+    }
+    if (managed) {
+      // Auch bei reiner Videoanfrage eine stumme Spur von Anfang an mitgeben.
+      if (!shared.length) managed.prepare = prepare;
       const opts = arguments[0] || {};
       args = [{ ...opts, systemAudio: "include", audio: {
         echoCancellation: true, ...opts.audio, noiseSuppression: false,
@@ -531,6 +554,17 @@
       } }];
     }
     return origGDM.apply(this, args).then((stream) => {
+      // Vor jeder weiteren Verarbeitung abtrennen. Auch bei einem Fehler in
+      // Web Audio darf kein ungedämpfter Computerton an Teams gelangen.
+      let initial;
+      if (managed) {
+        for (const track of stream.getAudioTracks()) {
+          track.enabled = false;
+          stream.removeTrack(track);
+          if (!initial && plan.key) initial = track;
+          else track.stop();
+        }
+      }
       try {                                    // nie die Freigabe selbst gefährden
         let t = stream.getVideoTracks()[0];
         const geometry = window.__tcRemoteGeometry;
@@ -543,7 +577,7 @@
             catch { diag("RDP: Videoausschnitt nicht verfügbar"); }
           }
           if (first && window.__tcSound) {
-            try { systemAudio = prepareSystemAudio(stream); }
+            try { systemAudio = prepareSystemAudio(stream, initial, plan); initial = null; }
             catch {
               window.__tcSound.toggle = () => updatePresenter("sound");
               diag("Nachträglicher Computerton nicht verfügbar");
@@ -559,8 +593,10 @@
             updatePresenter();
           }
         }
-      } catch {}
+      } catch {} finally { initial?.stop(); }
       return stream;
+    }).finally(() => {
+      if (managed?.prepare === prepare) delete managed.prepare;
     });
   };
 

@@ -75,4 +75,56 @@ for (const remote of [true, false]) {
   workspace.windowRemoved.emit(w);
   assert.equal(workspace.cursorPosChanged.count(), 0);
 }
-console.log("OK · Verschieben, Bildschirmrand, Größenwechsel und RDP-Schutzbereich");
+// Das Fenster überspannt zwei Ausgänge. Der Rand darf an der Naht weder
+// abgeschnitten werden noch beim schnellen Verschieben hängen bleiben.
+for (const remote of [false, true]) {
+  const screen = { name: remote ? "Virtual-Remote Monitor" : "DP-1", geometry: { x: 0, y: 0, width: 1400, height: 900 } };
+  const win = { internalId: "example", output: screen, desktops: ["one"], activities: ["work"], minimized: false,
+    frameGeometry: { x: -110, y: 35, width: 730, height: 390 }, frameGeometryChanged: signal(),
+    minimizedChanged: signal(), desktopsChanged: signal(), activitiesChanged: signal() };
+  const links = new Map();
+  const workspace = { activeScreen: screen, screens: [screen], windowList: () => [win],
+    windowAdded: signal(), windowRemoved: signal(), windowActivated: signal(),
+    constrain: (below, above) => links.set(above, below),
+    unconstrain: (below, above) => { assert.equal(links.get(above), below); links.delete(above); } };
+  vm.runInNewContext(script, { workspace });
+  function edge(key, side) {
+    const w = { resourceClass: "teams-app", frameGeometry: { x: 0, y: 0, width: 5, height: 5 },
+      caption: "Teams-Freigaberahmen " + encodeURIComponent(key) + " " + side + " 0x0" + (remote ? " rdp" : ""),
+      captionChanged: signal(), frameGeometryChanged: signal(), closeWindow() { this.closed = true; } };
+    workspace.windowAdded.emit(w);
+    return w;
+  }
+  const full = edge(screen.name, "bottom");
+  assert(full.keepAbove && full.onAllDesktops);
+  assert.equal(full.excludeFromCapture, !remote);
+  assert.equal(full.frameGeometry.y, 895);
+  assert.equal(links.size, 0);
+  const left = edge("win:example", "left"), right = edge("win:example", "right");
+  assert.equal(left.frameGeometry.x, -110);
+  assert.equal(links.get(right), win);
+  assert.equal(right.keepAbove, false);
+  assert.equal(right.excludeFromCapture, !remote);
+  for (let i = 0; i < 240; i++) {
+    win.frameGeometry.x++;
+    win.frameGeometry.width += 2;
+    win.frameGeometryChanged.emit();
+    assert.equal(right.frameGeometry.x, win.frameGeometry.x + win.frameGeometry.width - 5);
+  }
+  right.frameGeometry.width = 4.8;
+  right.frameGeometryChanged.emit();
+  assert.equal(right.frameGeometry.x + right.frameGeometry.width, win.frameGeometry.x + win.frameGeometry.width);
+  win.desktops = ["two"];
+  win.desktopsChanged.emit();
+  assert.deepEqual(right.desktops, ["two"]);
+  workspace.windowRemoved.emit(left);
+  assert.equal(links.size, 1);
+  workspace.windowRemoved.emit(win);
+  assert.equal(links.size, 0);
+  assert(right.closed && !full.closed);
+  for (const s of [win.minimizedChanged, win.activitiesChanged, win.desktopsChanged, win.frameGeometryChanged]) assert.equal(s.count(), 0);
+  assert(edge("win:gone", "bottom").closed);
+  delete workspace.constrain;
+  assert(edge("win:example", "top").closed, "Ohne Stapelregel keinen schwebenden Rahmen zeigen");
+}
+console.log("OK · Verschieben, Rahmen, Größenwechsel, Arbeitsflächen und RDP-Schutzbereich");

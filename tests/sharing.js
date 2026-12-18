@@ -1,0 +1,206 @@
+// Run via isolated.sh only. Real Wayland stacking, Electron capture and PipeWire
+// audio. Two local pages stand in for the browser and the window covering it.
+const { app, BrowserWindow, desktopCapturer, protocol, session } = require("electron");
+const child = require("node:child_process");
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const home = process.env.HOME;
+assert.equal(process.env.WAYLAND_DISPLAY, "teams-paste-test");
+assert.equal(process.env.XDG_RUNTIME_DIR, home + "/run");
+assert.equal(process.env.PULSE_SERVER, "unix:" + home + "/run/pulse/native");
+app.setName("teams-app");
+const profile = fs.mkdtempSync(home + "/share-");
+for (const key of ["userData", "sessionData", "appData", "home"]) app.setPath(key, profile);
+app.commandLine.appendSwitch("disable-background-networking");
+const sleep = n => new Promise(resolve => setTimeout(resolve, n));
+async function until(check, label) {
+  for (let i = 0; i < 160; i++) {
+    const value = await check();
+    if (value) return value;
+    await sleep(30);
+  }
+  throw Error("Timeout: " + label);
+}
+const run = w => str => w.webContents.executeJavaScript(str, true);
+const find = test => BrowserWindow.getAllWindows().find(test);
+async function click(w, selector) {
+  const pos = await run(w)('(() => {const r=document.querySelector(' + JSON.stringify(selector) +
+    ').getBoundingClientRect();return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()');
+  for (const type of ["mouseDown", "mouseUp"])
+    w.webContents.sendInputEvent({ type, ...pos, button: "left", clickCount: 1 });
+}
+
+// Copy this function to the private KWin script engine. Read the resulting
+// stack bottom to top, including the actual click target on the red left edge.
+function observe() {
+  workspace.windowAdded.connect(function (w) {
+    if (w.caption === "Shared") {
+      w.frameGeometry = { x: 90, y: 120, width: 700, height: 402 };
+      console.warn("Share-ID", String(w.internalId));
+    }
+    if (w.caption !== "Cover") return;
+    w.frameGeometry = { x: 480, y: 240, width: 550, height: 360 };
+    w.captionChanged.connect(function () {
+      const stack = workspace.stackingOrder.filter(c => !c.deleted).map(c => {
+        const name = c.caption.split(" "), g = c.frameGeometry;
+        return [name[0] === "Teams-Freigaberahmen" ? name[2] : name[0],
+          g.x, g.y, g.width, g.height, c.keepAbove, c.excludeFromCapture, c.minimized];
+      });
+      const hit = workspace.windowAt({ x: 92, y: 201 }, 1)[0];
+      console.warn("Share-stack", JSON.stringify({ stack, hit: hit && hit.caption }));
+    });
+  });
+}
+fs.writeFileSync(home + "/probe.js", "(" + observe.toString() + ")()");
+const kwin = (...args) => child.execFileSync("qdbus-qt6", ["org.kde.KWin", "/Scripting", ...args]);
+kwin("org.kde.kwin.Scripting.loadScript", home + "/probe.js", "share-test");
+kwin("org.kde.kwin.Scripting.start");
+const log = () => fs.readFileSync(home + "/kw.log", "utf8");
+let sample, sampleId, requests = 0;
+// Only replace the portal's source list and source lookup. Use Electron's
+// real display media request handler, picker, popup, preload and loopback.
+const exec = child.execFile;
+child.execFile = function (cmd, args, opts, cb) {
+  if (cmd !== "busctl" || args[4] !== "org.freedesktop.impl.portal.desktop.teamsapp") return exec.apply(this, arguments);
+  const svc = { Active: true, Sources: JSON.stringify({ screens: [{ id: "s", name: "Virtual-0" }],
+    windows: [{ id: sampleId, title: "Shared" }] }) };
+  setImmediate(() => cb(null, JSON.stringify({ data: [svc[args[7]]] })));
+};
+desktopCapturer.getSources = async () => [sample.webContents.mainFrame];
+app.whenReady().then(() => {
+  protocol.handle("https", () => new Response("<!doctype html><title>Call</title>", { headers: { "Content-Type": "text/html" } }));
+  const ses = session.defaultSession, set = ses.setDisplayMediaRequestHandler.bind(ses);
+  ses.setDisplayMediaRequestHandler = fn => set((req, cb) => { requests++; return fn(req, cb); });
+});
+require("../app/main.js");
+
+function playTone() {
+  const tone = child.spawn("pacat", ["--playback", "--device=Base", "--channels=2", "--format=s16le",
+    "--rate=48000", "--client-name=Example", "--latency-msec=80"]);
+  const buf = Buffer.alloc(4800 * 4);
+  for (let i = 0; i < 4800; i++) for (let ch = 0; ch < 2; ch++)
+    buf.writeInt16LE(Math.round(10000 * Math.sin(i * 2 * Math.PI * 440 / 48000)), 4 * i + 2 * ch);
+  function feed() {
+    if (!tone.stdin.write(buf)) tone.stdin.once("drain", feed);
+    else setImmediate(feed);
+  }
+  tone.stdin.on("error", () => {});
+  feed();
+  return tone;
+}
+app.whenReady().then(async () => {
+  const main = BrowserWindow.getAllWindows()[0], call = run(main);
+  await until(() => call("!!window.__tcVer"), "Companion preload");
+  const tone = playTone();
+  async function example(title) {
+    const w = new BrowserWindow({ title, width: 560, height: 380 });
+    await w.loadURL("data:text/html,<title>" + title + "</title><body>Local example</body>");
+    return w;
+  }
+  sample = await example("Shared");
+  sampleId = await until(() => log().match(/Share-ID (\S+)/)?.[1], "KWin ID");
+  const cover = await example("Cover");
+  await call('window.open("about:blank?frame=false&alwaysOnTop=true","");true');
+  const panel = await until(() => find(w => w.webContents.getURL().startsWith("about:blank?")), "Teams popup");
+  const bar = run(panel);
+  const html = '<div data-testid="presenter-toolbar-renderer-expanded-inner" style="display:flex"><div data-tid="ubar-toolbar-wrapper">' +
+    '<button id="share-system-audio-button" disabled>Sound <span>Off</span></button></div></div>';
+  await bar('document.body.style="margin:0";document.body.innerHTML=' + JSON.stringify(html) +
+    ';window.restarts=0;document.onclick=()=>window.restarts++;true');
+  async function pick(selector) {
+    const picker = await until(() => find(w => w.webContents.getURL().endsWith("/sharepicker.html") && w.isVisible()), "picker");
+    await until(() => run(picker)('!!document.querySelector(".item")'), "sources");
+    assert.equal(await run(picker)('document.querySelector("#sound").checked'), false);
+    await click(picker, selector);
+  }
+  async function start() {
+    await call("window.pending=navigator.mediaDevices.getDisplayMedia({video:true,audio:false});true");
+    await pick(".grid:last-child .item");
+    await call("pending.then(s=>{window.share=s;window.copy=s.clone();window.video=s.getVideoTracks()[0]})");
+  }
+  await start();
+  await until(() => panel.isVisible() && bar('!!document.querySelector("[data-tc-sound-toggle]:enabled")'), "sound control");
+  assert.equal(await bar('document.querySelector("#share-system-audio-button").getClientRects().length'), 0);
+  await call("const ctx=new AudioContext(), meter=ctx.createAnalyser(); ctx.createMediaStreamSource(copy).connect(meter);" +
+    "const peak=()=>{const b=new Float32Array(2048);meter.getFloatTimeDomainData(b);return Math.max(...b)};ctx.resume()");
+  await bar('document.querySelector("[data-tc-sound-toggle]").click()');
+  await call("window.__tcSound.toggle()");
+  await sleep(300);
+  assert.equal(await call("peak()"), 0);
+  let n = 0;
+  async function stackCheck(front, { minimized = false, screen = false } = {}) {
+    front.focus();
+    await until(() => front.isFocused(), "foreground");
+    await sleep(150);
+    const label = "Test" + ++n;
+    cover.setTitle(label);
+    const result = await until(() => {
+      const row = log().split("\n").find(s => s.includes("Share-stack ") && s.includes('"' + label + '"'));
+      return row && JSON.parse(row.split("Share-stack ")[1]);
+    }, "stack snapshot");
+    const names = result.stack.map(s => s[0]), source = names.indexOf("Shared"), other = names.indexOf(label);
+    assert(source >= 0 && other >= 0);
+    if (!minimized) assert.equal(result.hit, "Shared", JSON.stringify(result));
+    const [x,y,width,height] = screen || sample.isFullScreen() ? [0,0,1366,768] : [90,120,700,402];
+    for (const [side, rect] of Object.entries({
+      top: [x,y,width,5], bottom: [x,y+height-5,width,5], left: [x,y,5,height], right: [x+width-5,y,5,height]
+    })) {
+      const i = names.indexOf(side);
+      assert(i > source && (screen ? i > other : front === cover ? i < other : other < source), JSON.stringify(result));
+      assert.deepEqual(result.stack[i].slice(1,5).map(Math.round), rect);
+      assert.deepEqual(result.stack[i].slice(5), [screen, true, minimized]);
+    }
+    assert(names.indexOf("Teams-Freigabeleiste") > Math.max(other, source));
+  }
+  await stackCheck(sample);
+  await stackCheck(cover);
+  await stackCheck(sample);
+  sample.minimize();
+  await until(() => sample.isMinimized(), "minimize shared window");
+  await stackCheck(cover, { minimized: true });
+  sample.restore();
+  await stackCheck(sample);
+  sample.setFullScreen(true);
+  await until(() => sample.isFullScreen(), "fullscreen");
+  await stackCheck(sample);
+  async function sound(w, selector, on) {
+    await click(w, selector);
+    await until(async () => await run(w)('document.querySelector("' + selector + '").getAttribute("aria-pressed")') === String(on), "sound state");
+    await until(async () => on ? (await call("peak()")) > .05 : (await call("peak()")) === 0, "signal on cloned track");
+    assert(await call('video === share.getVideoTracks()[0] && video.readyState === "live"'));
+  }
+  for (const on of [true, false, true]) await sound(panel, "[data-tc-sound-toggle]", on);
+  assert.equal(await bar("restarts"), 0);
+  assert.equal(requests, 1, "sound switches requested another capture");
+  await click(panel, '[data-tc-tool="switch"]');
+  await pick(".grid .item");
+  await until(() => panel.isVisible() && panel.getTitle().includes("Virtual-0"), "screen selected");
+  await until(() => find(w => w.isVisible() && w.getTitle().startsWith("Teams-Freigaberahmen Virtual-0 ")), "screen frame");
+  await stackCheck(sample, { screen: true });
+  await stackCheck(cover, { screen: true });
+  await until(async () => await call("peak()") > .05, "sound after changing source");
+  await sound(panel, "[data-tc-sound-toggle]", false);
+  await sound(panel, "[data-tc-sound-toggle]", true);
+  assert.equal(requests, 2, "only changing the picture needs a second capture");
+  const stop = async () => {
+    await call("share.getVideoTracks()[0].stop();copy.getVideoTracks()[0].stop()");
+    await until(() => !find(w => w.isVisible() && w.getTitle().startsWith("Teams-Freigabe")), "share ended");
+    assert(await call('[copy,share].every(s=>s.getAudioTracks()[0].readyState==="ended")'));
+  };
+  await stop();
+  panel.destroy();
+  await start();
+  const local = await until(() => find(w => w.isVisible() && w.webContents.getURL().endsWith("/sharebar.html")), "local toolbar");
+  await until(() => run(local)('!!document.querySelector("#sound:enabled[aria-pressed]")'), "first presenter state");
+  await call("ctx.createMediaStreamSource(copy).connect(meter);true");
+  assert.equal(await run(local)('document.getElementById("sound").getAttribute("aria-pressed")'), "false");
+  assert.equal(await call("peak()"), 0);
+  await sound(local, "#sound", true);
+  await sound(local, "#sound", false);
+  assert.equal(requests, 3);
+  await stop();
+  await call("ctx.close()");
+  tone.kill();
+  console.log("OK – KWin window border, click-through, stacking, popup and local toolbar, loopback and reset");
+  app.quit();
+}).catch(e => { console.error(e); app.exit(1); });

@@ -7,18 +7,23 @@ rule() {      # rule <Gruppe> <Beschreibung> <Titel-Regex>: Hilfsfenster der App
   kw Description "$2"
   kw wmclass teams-app; kw wmclassmatch 1; kw wmclasscomplete false
   kw title "$3"; kw titlematch 3
-  kw above true; kw aboverule 2
   kw noborder true; kw noborderrule 2
   kw skiptaskbar true; kw skiptaskbarrule 2
   kw skippager true; kw skippagerrule 2
   kw skipswitcher true; kw skipswitcherrule 2
-  kw desktops ""; kw desktopsrule 2
   order=$(kreadconfig6 --file kwinrulesrc --group General --key Order)
   case ",$order," in *",$R,"*) ;; *) order="${order:+$order,}$R";; esac
   kwriteconfig6 --file kwinrulesrc --group General --key Order "$order"
   kwriteconfig6 --file kwinrulesrc --group General --key count "$(echo "$order" | tr ',' '\n' | grep -c .)"
 }
 rule teams-toast "Teams-Benachrichtigungen" "^Teams-Benachrichtigung Hinweis$"
+kw above true; kw aboverule 2
+kw desktops ""; kw desktopsrule 2
 kw acceptfocus false; kw acceptfocusrule 2  # beim Klick ins Antwortfeld ändert sich der Titel
 rule teams-share "Teams-Freigabeleiste und -rahmen" "^Teams-Freigabe"
+# Nur Leiste und Bildschirmrahmen liegen überall oben. Die alten Zwangsregeln
+# auch bei einem Update entfernen, damit KWin dem geteilten Fenster folgen kann.
+for key in above aboverule desktops desktopsrule; do
+  kwriteconfig6 --file kwinrulesrc --group "$R" --key "$key" --delete
+done
 kw acceptfocus false; kw acceptfocusrule 2    # nie Fokus; Klicks auf "Präsentation beenden" kommen trotzdem an

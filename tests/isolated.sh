@@ -24,7 +24,7 @@ trap cleanup EXIT
 pipewire >"$HOME/pw.log" 2>&1 &
 sleep .4
 wireplumber -p policy >"$HOME/wp.log" 2>&1 &
-kwin_wayland --virtual --width 1366 --height 768 --no-lockscreen --no-global-shortcuts --no-kactivities --socket teams-paste-test >"$HOME/kw.log" 2>&1 &
+QT_FORCE_STDERR_LOGGING=1 kwin_wayland --virtual --width 1366 --height 768 --no-lockscreen --no-global-shortcuts --no-kactivities --socket teams-paste-test >"$HOME/kw.log" 2>&1 &
 export WAYLAND_DISPLAY=teams-paste-test
 for i in {1..60}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .1; done
 test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
@@ -49,6 +49,7 @@ pipewire-pulse >"$HOME/pulse.log" 2>&1 &
 for i in {1..60}; do pactl info >/dev/null 2>&1 && break; sleep .1; done
 pactl load-module module-null-sink sink_name=Base sink_properties=device.description=Base
 pactl set-default-sink Base
+timeout -k 3s 35s "$E" --ozone-platform=wayland --disable-gpu "$PWD/sharing.js"
 pactl load-module module-remap-source master=Base.monitor source_name=MicA source_properties=device.description=MicA
 pactl set-default-source MicA
 pacat --client-name=teams-app --device=Base --playback --latency-msec=70 </dev/zero &

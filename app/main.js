@@ -3,6 +3,7 @@
 // preload.js in jeder Teams-Seite; die Benachrichtigungskarten zeigt toast.html.
 const { app, BrowserWindow, Tray, Menu, Notification, webContents, ipcMain, shell, session, desktopCapturer, globalShortcut, clipboard, ClipboardItem } = require("electron");
 const { execFile, spawn } = require("child_process");
+const { randomUUID } = require("node:crypto");
 const fs = require("fs"), path = require("path");
 
 const { titleText, localTitle, linkFormats, publicTitle } = require("./link-title");
@@ -192,8 +193,7 @@ async function pickSource(wc, audioRequested, includeSound) {     // → gewähl
 
 // ---------------------------------------------------------------- Bildschirmfreigabe: Rahmen und Freigabeleiste
 // Wie im Windows-Client: 5 px roter Rahmen um den geteilten Bildschirm und oben eine Leiste zum Beenden.
-// Der Rahmen besteht aus vier schmalen Fenstern, damit nichts Klicks abfängt; Platz, "immer im Vordergrund"
-// und "nicht mit aufnehmen" setzt das KWin-Skript anhand des Fenstertitels.
+// Vier klickdurchlässige Streifen. KWin setzt Lage, Stapelreihenfolge und Aufnahmeschutz.
 let presenterBar = null, presenterState = null;
 let shareWins = [], shareFrame = null;
 let sharePick = null;              // was in der eigenen Auswahl gewählt wurde; null: Plasma-Dialog
@@ -212,8 +212,9 @@ function attachGrip(w, title) {
 // Ziel für das KWin-Skript: Ausgang, "win:<Fensterkennung>" (eigene Auswahl) oder "-" (unbekannt)
 const shareKey = () => encodeURIComponent(sharePick ? sharePick.name || "win:" + sharePick.id : "-");
 const sameFrame = (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId;
-// Ein echter Klick in der Leiste autorisiert genau eine Audioanforderung
-// aus dem bereits freigebenden Frame. Keine Freigabe über Seitentitel oder postMessage.
+// Nur der Hauptprozess autorisiert das Entstummen für diese Freigabe. Der
+// Schlüssel bleibt außerhalb von DOM, postMessage und den Statusmeldungen.
+const soundKeys = new WeakMap();
 let inhibit = null, audioCapture = null, nextAppId = 0, selectedStream = null;
 let changing = null, previewTimer = null, previewOwner = null, devices;
 const { audioPreferences, applications, capture } = require("./audio");
@@ -349,9 +350,9 @@ async function toggleShareAudio(forceSystem = false) {
   if (!forceSystem && !sound.on && selectedStream) {
     return chooseAudio(selectedStream, frame).catch(() => log("Tonquelle nicht verfügbar"));
   }
-  const request = audioRequest = { frame, allow: forceSystem || !sound.on, expires: Date.now() + 2000 };
+  const request = audioRequest = { frame, allow: !sound?.prepared && (forceSystem || !sound.on), expires: Date.now() + 2000 };
   try {
-    await frame.executeJavaScript("window.__tcSound?.toggle?.()", true);
+    await frame.executeJavaScript("window.__tcSound?.toggle?.(" + JSON.stringify(soundKeys.get(frame)) + ")", true);
   } catch { log("Computerton konnte nicht umgeschaltet werden"); }
   finally { if (audioRequest === request) audioRequest = null; }
 }
@@ -399,6 +400,7 @@ function shareEnd(rebuild = false) {
   if (!rebuild) {
     if (changing && pickDone) pickDone("");
     changing = null;
+    if (shareFrame) soundKeys.delete(shareFrame);
     selectedStream = null;
     stopAppAudio();
     privacy(false);
@@ -434,7 +436,7 @@ async function shareStart(frame, forced, size, cropped = false, rebuild = false)
     return w;
   };
   for (const side of ["top", "bottom", "left", "right"])
-    mk(`Teams-Freigaberahmen ${out} ${side} ${size}${mode}`, { width: 200, height: 5, backgroundColor: "#ff0000" })
+    mk(`Teams-Freigaberahmen ${out} ${side} ${size}${mode}`, { width: 5, height: 5, hasShadow: false, backgroundColor: "#ff0000" })
       .loadURL("data:text/html,<body style='margin:0;background:red'>");
   // Erst Teams selbst öffnen lassen. Bei einem verspäteten Original die Ersatzleiste schließen.
   const fallback = async () => {
@@ -862,11 +864,11 @@ else app.whenReady().then(() => {
   // Bildschirmfreigabe: unter Wayland fragt der Portal-Dialog von Plasma, was geteilt wird
   ses.setDisplayMediaRequestHandler(async (req, cb) => {
     try {
-      if (audioRequest?.allow && sameFrame(audioRequest.frame, req.frame) && sameFrame(shareFrame, req.frame)) {
-        const ok = req.audioRequested && Date.now() <= audioRequest.expires;
+      if (audioRequest && sameFrame(audioRequest.frame, req.frame) && sameFrame(shareFrame, req.frame)) {
+        const ok = audioRequest.allow && req.audioRequested && Date.now() <= audioRequest.expires;
         audioRequest.allow = false;
-        // Chromium verlangt bei getDisplayMedia ein Videoziel. Nur lokal den
-        // eigenen Frame verwenden. Die Hilfsspur wird sofort verworfen.
+        // Nur zur Wiederherstellung einer verlorenen Tonquelle. Chromium
+        // verlangt ein Videoziel, die Hilfsspur wird sofort verworfen.
         return cb(ok ? { video: req.frame, audio: "loopback" } : {});
       }
       // audioRequested gibt nur an, ob Chromium eine Tonspur liefern kann.
@@ -885,7 +887,14 @@ else app.whenReady().then(() => {
       if (!src[0]) throw new Error("keine Quelle");
       const geometry = pick?.controls && pick.name === "Virtual-Remote Monitor" ? { w: pick.w, h: pick.h } : null;
       await req.frame.executeJavaScript("window.__tcRemoteGeometry = " + JSON.stringify(geometry)).catch(() => {});
-      cb(pick?.audio ? { video: src[0], audio: "loopback" } : { video: src[0] });
+      // Nur der wartende Companion-Hook kann die lokale, zunächst stumme
+      // Loopback-Spur übernehmen. Ohne Bestätigung ausschließlich Video liefern.
+      const key = randomUUID();
+      const prepared = !job && req.audioRequested && inApp(req.securityOrigin) && await req.frame.executeJavaScript(
+        "window.__tcSound?.prepare?.(" + JSON.stringify(key) + ", " + (pick?.audio === true) + ") === true"
+      ).catch(() => false);
+      if (prepared) soundKeys.set(req.frame, key);
+      cb(prepared ? { video: src[0], audio: "loopback" } : { video: src[0] });
     } catch (e) {
       log("Freigabe:", String(e && e.message || e).slice(0, 200));
       if (!shareFrame) sharePick = null;
