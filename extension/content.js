@@ -354,12 +354,19 @@
       if (d.type === "notify") window.postMessage({ __tc: "to-page", type: "fallback", id: d.id }, location.origin);
       return;
     }
-    if (d.type === "notify") recentTitles.push({ title: d.title, t: Date.now() });
-    chrome.runtime.sendMessage(Object.assign({}, d, { type: "notif-" + d.type }), (r) => {
-      void chrome.runtime.lastError;
-      if (d.type === "notify")
-        window.postMessage({ __tc: "to-page", type: r && r.ok ? "shown" : "fallback", id: d.id }, location.origin);
-    });
+    if (d.type === "notify") {
+      const { id, title, body, tag, requireInteraction } = d;
+      const now = Date.now();
+      const recent = { id, title, body, t: now };
+      recentTitles.add(recent);
+      setTimeout(() => recentTitles.delete(recent), 8000);
+      sendCard({ type: "notif-notify", id, title, body, tag, requireInteraction }, notificationAvatar(e.ports[0]), r => {
+        void chrome.runtime.lastError;
+        window.postMessage({ __tc: "to-page", type: r?.ok ? "shown" : "fallback", id }, location.origin);
+      });
+      return;
+    }
+    chrome.runtime.sendMessage({ ...d, type: "notif-" + d.type }, () => void chrome.runtime.lastError);
   });
   chrome.runtime.onMessage.addListener((m) => {
     if (m.type === "notif-action" && inApp[m.id]) {
@@ -387,7 +394,7 @@
     if (root) root.appendChild(hideCss); else setTimeout(addCss, 10);
   })();
 
-  const recentTitles = [];                 // von hook.js gemeldete Benachrichtigungen
+  const recentTitles = new Set();                 // von hook.js gemeldete Benachrichtigungen
   const normC = (x) => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
   const mirrored = new WeakSet();
   const inApp = {};                        // Karten-ID -> Einblendung
@@ -395,19 +402,100 @@
   function leafTexts(el) {
     const out = [];
     el.querySelectorAll("*").forEach((e) => {
-      if (e.children.length === 0 && e.textContent.trim()) out.push(e.textContent.trim());
+      if (!e.children.length && !e.closest(AVATAR + ", .fui-Avatar") && e.textContent.trim()) out.push(e.textContent.trim());
     });
     return out;
   }
-  async function imgData(el) {
-    const img = el.querySelector("img");
-    if (!img || !img.src) return "";
+  // Render decoded pixels before sending them. Teams supplies SVGs,
+  // photos and blob URLs. A 144px PNG covers the largest card at 2x scale.
+  function avatarPng(img) {
+    if (!img?.complete) return "";
+    const w = img.naturalWidth, h = img.naturalHeight, edge = Math.min(w, h);
+    if (edge < 2) return "";
     try {
-      const b = await (await fetch(img.src, { credentials: "include" })).blob();
-      if (b.size > 500000) return "";
-      return await new Promise((res) => { const fr = new FileReader();
-        fr.onload = () => res(String(fr.result).split(",")[1] || ""); fr.onerror = () => res(""); fr.readAsDataURL(b); });
+      const canvas = document.createElement("canvas");
+      const size = canvas.width = canvas.height = Math.min(144, edge);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, (w - edge) / 2, (h - edge) / 2, edge, edge, 0, 0, size, size);
+      const pixels = ctx.getImageData(0, 0, size, size).data;
+      for (let i = 3; i < pixels.length; i += 4)
+        if (pixels[i]) return canvas.toDataURL("image/png").split(",")[1];
+    } catch {}  // Cross-origin pixels may be unavailable.
+    return "";
+  }
+
+  async function notificationAvatar(port) {
+    if (!port) return "";
+    let url;
+    try {
+      const src = await new Promise(resolve => {
+        const timer = setTimeout(() => resolve(null), 4000);
+        port.onmessage = e => { clearTimeout(timer); resolve(e.data); };
+      });
+      port.close();
+      const img = new Image();
+      if (src instanceof Blob && src.size <= 4 * 1024 * 1024) {
+        url = URL.createObjectURL(src);
+        img.src = url;
+      } else if (typeof src === "string" && /^data:image\//i.test(src) && src.length <= 6 * 1024 * 1024) {
+        img.src = src;
+      } else return "";
+      await img.decode();
+      return avatarPng(img);
     } catch { return ""; }
+    finally { if (url) URL.revokeObjectURL(url); }
+  }
+
+  // The Electron card can appear immediately. An older native messaging
+  // host has only a single show operation, so send it the PNG inline.
+  function sendCard(msg, image, callback) {
+    if (chrome.runtime.id !== "teams-app") {
+      image.then(icon => chrome.runtime.sendMessage({ ...msg, icon }, callback));
+      return;
+    }
+    chrome.runtime.sendMessage(msg, r => {
+      callback(r);
+      if (r?.ok) image.then(icon => updateAvatar(msg.id, icon));
+    });
+  }
+  function updateAvatar(id, icon) {
+    if (icon && alive()) chrome.runtime.sendMessage({ type: "notif-avatar", id, icon });
+  }
+
+  const AVATAR = '[data-testid="normal-toast-image"], [data-testid="msn-image"]';
+  function cardImage(group) {
+    const slot = group.querySelector(AVATAR);
+    if (slot?.matches("img")) return slot;
+    const images = Array.from((slot || group).querySelectorAll("img")).filter(img =>
+      !img.closest('button, [role="button"], [data-testid^="teams-icon"], [data-testid*="badge"], [data-testid^="reaction-"], .fui-Avatar__badge'));
+    if (slot) return images.find(img => img.matches(".fui-Avatar__image")) || images[0];
+    // Call cards may include a smaller queue photo above the caller.
+    const avatars = images.filter(img => img.closest(".fui-Avatar, .fui-Avatar__image"));
+    if (avatars.length) return avatars.sort((a, b) => b.width - a.width)[0];
+    return images.length === 1 && images[0].width >= 28 ? images[0] : null;
+  }
+
+  // Use the image Teams has already loaded, even if its blob URL has
+  // since been revoked. React may mount or replace the avatar later.
+  function inAppAvatar(group) {
+    return new Promise(resolve => {
+      const observer = new MutationObserver(check);
+      const timer = setTimeout(() => finish(""), 3800);
+      function finish(icon) {
+        clearTimeout(timer);
+        observer.disconnect();
+        group.removeEventListener("load", check, true);
+        resolve(icon);
+      }
+      function check() {
+        if (!group.isConnected) return finish("");
+        const icon = avatarPng(cardImage(group));
+        if (icon) finish(icon);
+      }
+      observer.observe(group, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset"] });
+      group.addEventListener("load", check, true);
+      check();
+    });
   }
   function checkInApp() {
     if (!alive()) return;
@@ -416,7 +504,7 @@
     area.querySelectorAll('[role="group"]').forEach((g) => {
       if (mirrored.has(g)) return;
       mirrored.add(g);
-      setTimeout(async () => {
+      setTimeout(() => {
         if (!g.isConnected) return;
         const lines = leafTexts(g).filter((t) => !/^microsoft teams$/i.test(t));
         if (!lines.length) return;
@@ -426,11 +514,20 @@
                                                        () => void chrome.runtime.lastError);
         const reveal = () => area.style.setProperty("opacity", "1", "important") ||
                              area.style.setProperty("pointer-events", "auto", "important");
-        if (recentTitles.some((r) => now - r.t < 8000 && (normC(r.title) === normC(title) ||
-            normC(g.textContent).includes(normC(r.title))))) { log("schon als Karte"); return; }
+        const matches = [...recentTitles].filter(r => now - r.t < 8000 && (normC(r.title) === normC(title) ||
+          normC(g.textContent).includes(normC(r.title))));
+        if (matches.length) {
+          // A duplicate in-app banner sometimes has the photo missing from
+          // the browser notification. Never match a person by substring.
+          const same = matches.filter(r => normC(r.title) === normC(title) && body && r.body === body);
+          if (same.length === 1 && chrome.runtime.id === "teams-app")
+            inAppAvatar(g).then(icon => updateAvatar(same[0].id, icon));
+          log("schon als Karte");
+          return;
+        }
         const id = "ia" + now.toString(36) + "-" + iaSeq++;
         inApp[id] = g;
-        chrome.runtime.sendMessage({ type: "notif-notify", id, title, body, icon: await imgData(g) }, (r) => {
+        sendCard({ type: "notif-notify", id, title, body }, inAppAvatar(g), (r) => {
           void chrome.runtime.lastError;
           if (r && r.ok) { log("als Karte gespiegelt"); return; }
           log("Karte fehlgeschlagen, Teams-Einblendung bleibt sichtbar");

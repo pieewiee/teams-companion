@@ -96,7 +96,10 @@ const dnd = () => new Promise((res) => execFile("busctl", ["--user", "get-proper
 // Feste Fenster lassen sich sonst nur vergrößern: die Mindestgröße steht auf der aktuellen Größe
 const fit = (w, width, height) => { w.setMinimumSize(1, 1); w.setSize(width, height); };
 let toastWin = null, toastLoaded = null;
-const notifWc = {};
+const notifWc = new Map();
+// The isolated script supplies a small base64 PNG, never a remote URL.
+const cardIcon = icon => typeof icon === "string" && icon.length <= 160000 &&
+  /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(icon) ? icon : "";
 function toastSend(m) {
   if (shareFrame) return Promise.resolve();
   if (!toastWin) {
@@ -136,7 +139,7 @@ ipcMain.on("toast", (e, m) => {
     if (!TEST && !toastWin.isVisible()) toastWin.showInactive();
   }
   if (m.type === "action") {
-    const n = notifWc[m.id]; delete notifWc[m.id];
+    const n = notifWc.get(m.id); notifWc.delete(m.id);
     if (!n || n.wc.isDestroyed()) return;
     if (["click", "join", "accept", "video"].includes(m.action)) show(BrowserWindow.fromWebContents(n.wc));
     try { n.frame.send("tc", { type: "notif-action", id: m.id, action: m.action, text: String(m.text || "") }); } catch {}
@@ -212,6 +215,7 @@ function privacy(on) {
     inhibit = null;
     return;
   }
+  notifWc.clear();
   if (toastWin && !toastWin.isDestroyed()) { toastWin.destroy(); toastWin = null; }
   if (inhibit) return;
   const child = inhibit = spawn(path.join(ROOT, "bin/teams-presentation"), [], { stdio: ["pipe", "ignore", "ignore"] });
@@ -682,25 +686,40 @@ ipcMain.handle("tc", async (e, msg) => {
     case "popout": case "notif-meeting":
       popout(msg);
       return { ok: true };
-    case "notif-notify":
-      if (shareFrame || wc !== mainWin.webContents) return { ok: true };     // jedes Teams-Fenster meldet dasselbe: nur das Hauptfenster zeigt Karten
-      return (async () => {
+    case "notif-notify": {
+      if (shareFrame || wc !== mainWin.webContents) return { ok: true };     // nur das Hauptfenster zeigt Karten
+      const record = { wc, frame: e.senderFrame };
+      notifWc.set(msg.id, record);
+      try {
         const title = String(msg.title || "").slice(0, 200), body = String(msg.body || "").slice(0, 500);
         const kind = kindOf(title, body);
         if (kind === "chat" && await dnd()) return { ok: true };
         const theme = await themeOf(wc);
-        if (shareFrame) return { ok: true };
-        notifWc[msg.id] = { wc, frame: e.senderFrame };
-        await toastSend({ type: "show", id: msg.id, title, body, kind, theme,
-                          icon: /^[A-Za-z0-9+/=]+$/.test(msg.icon || "") ? msg.icon : "" });
+        if (shareFrame || notifWc.get(msg.id) !== record) return { ok: true };
+        await toastSend({ type: "show", id: msg.id, title, body, kind, theme, icon: cardIcon(msg.icon) });
+        record.shown = true;
         if (!mainWin.isFocused()) mainWin.flashFrame(true);      // Taskleiste blinkt wie im Original
         return { ok: true };
-      })().catch((err) => { log("Karte:", String(err && err.message || err).slice(0, 200)); return { ok: false }; });
+      } catch (err) {
+        log("Karte:", String(err && err.message || err).slice(0, 200));
+        return { ok: false };
+      } finally {
+        if (!record.shown && notifWc.get(msg.id) === record) notifWc.delete(msg.id);
+      }
+    }
+    case "notif-avatar": {
+      const record = notifWc.get(msg.id);
+      if (!toastWin || shareFrame || !record?.shown || record.wc !== wc || record.frame !== e.senderFrame) return;
+      const icon = cardIcon(msg.icon);
+      if (icon) toastSend({ type: "avatar", id: msg.id, icon });
+      return;
+    }
     case "notif-reply-result":
       if (toastWin) toastSend({ type: "reply-result", id: msg.id, ok: !!msg.ok });
       return;
     case "notif-close":
-      delete notifWc[msg.id];
+      if (notifWc.get(msg.id)?.frame !== e.senderFrame) return;
+      notifWc.delete(msg.id);
       if (toastWin) toastSend({ type: "close", id: msg.id });
       return;
     case "call-ui":

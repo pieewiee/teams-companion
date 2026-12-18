@@ -104,12 +104,29 @@ function replied(c, ok) {
   else { tc.send({ type: "reply-failed", text: c.sent }); finish(c, "failed", false); }   // main.js rettet den Text
 }
 
+// Keep the initials until a real picture has decoded. A late photo must
+// never recreate a closed card or replace a draft in its reply field.
+function setAvatar(c, icon) {
+  if (!icon || c.done || c.photo) return;
+  const img = el("img", "avatar");
+  img.alt = "";
+  img.onload = () => {
+    if (c.done || c.photo || img.naturalWidth < 2 || img.naturalHeight < 2) return;
+    c.photo = true;
+    c.avatar.replaceWith(img);
+    if (c.kind === "call") {
+      c.el.style.backgroundImage = `url("${img.src}")`;
+      c.el.prepend(el("div", "shade"));
+    }
+  };
+  img.src = "data:image/png;base64," + icon;
+}
+
 function add(m) {
   if (cards.has(m.id)) return;
   for (const old of cards.values()) if (cards.size >= MAX && !busy(old)) finish(old, "timeout");
-  const kind = TIMEOUT[m.kind] ? m.kind : "chat", c = { id: m.id, el: el("div", "card" + (kind === "chat" ? "" : " big")) };
-  const pic = m.icon ? "data:image/png;base64," + m.icon : "";
-  if (kind === "call" && pic) { c.el.style.backgroundImage = `url("${pic}")`; c.el.append(el("div", "shade")); }
+  const kind = TIMEOUT[m.kind] ? m.kind : "chat";
+  const c = { id: m.id, kind, el: el("div", "card" + (kind === "chat" ? "" : " big")) };
 
   const hdr = el("div", "hdr"), logo = el("img"), x = el("button");
   logo.src = "icon.png"; logo.alt = "";
@@ -117,12 +134,11 @@ function add(m) {
   hdr.append(logo, el("span", "", "Microsoft Teams"), x);
 
   const main = el("div", "main"), row = el("div", "row"), text = el("div", "text");
-  let av;
-  if (pic) { av = el("img", "avatar"); av.src = pic; av.alt = ""; }
-  else av = el("div", "avatar", (m.title.match(/(?<![\p{L}\p{N}])[\p{L}\p{N}]/gu) || []).slice(0, 2).join("").toUpperCase());
+  const initials = (m.title.match(/(?<![\p{L}\p{N}])[\p{L}\p{N}]/gu) || []).slice(0, 2).join("").toUpperCase();
+  c.avatar = el("div", "avatar", initials || "?");
   text.append(el("div", "title", m.title));
   if (m.body) text.append(el("div", "body", m.body));
-  row.append(av, text); row.onclick = () => finish(c, "click");
+  row.append(c.avatar, text); row.onclick = () => finish(c, "click");
   main.append(row);
   if (kind === "chat") {
     const box = el("div", "reply"), send = el("button");
@@ -156,6 +172,7 @@ tc.on((m) => {
     add(m);
   }
   const c = cards.get(m.id);
+  if (c && (m.type === "show" || m.type === "avatar")) setAvatar(c, m.icon);
   if (m.type === "reply-result" && c) replied(c, m.ok);
   if (m.type === "close" && c) finish(c, "closed", false);
 });

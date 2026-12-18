@@ -13,20 +13,21 @@
     return !!t && !!w && (t === w || t.includes(w) || w.includes(t));
   }
   let seq = 0;
-  const post = (m) => window.postMessage(Object.assign({ __tc: "from-page" }, m), location.origin);
+  const post = (m, transfer = []) => window.postMessage({ __tc: "from-page", ...m }, location.origin, transfer);
 
-  async function iconData(url) {
-    if (!url) return "";
+  // Fetch in Teams' page context. Start before Teams can revoke a blob URL.
+  // Only the image crosses the bridge, never a URL for the companion to fetch.
+  async function notificationIcon(src) {
     try {
-      const b = await (await fetch(url, { credentials: "include" })).blob();
-      if (!b.type.startsWith("image/") || b.size > 500000) return "";
-      return await new Promise((res) => {
-        const fr = new FileReader();
-        fr.onload = () => res(String(fr.result).split(",")[1] || "");
-        fr.onerror = () => res("");
-        fr.readAsDataURL(b);
-      });
-    } catch { return ""; }
+      if (/^data:image\//i.test(src)) return src.length <= 6 * 1024 * 1024 ? src : null;
+      const url = new URL(src, document.baseURI);
+      if (!["blob:", "https:"].includes(url.protocol)) return null;
+      const cdn = /(^|\.)(cdn\.office\.net|onecdn\.static\.microsoft|msftauthimages\.net)$/.test(url.hostname);
+      const response = await fetch(url, { credentials: cdn ? "omit" : "include", signal: AbortSignal.timeout(3500) });
+      if (!response.ok || +response.headers.get("content-length") > 4 * 1024 * 1024) return null;
+      const blob = await response.blob();
+      return blob.size <= 4 * 1024 * 1024 ? blob : null;
+    } catch { return null; }
   }
 
   class TeamsNotification extends EventTarget {
@@ -45,8 +46,16 @@
       if (this.tag) for (const [id, n] of live) if (n.tag === this.tag) { live.delete(id); post({ type: "close", id }); }
       if (viewingChatOf(this.title)) { setTimeout(() => this.__fire("close"), 0); return; }
       live.set(this.__id, this);
-      iconData(this.icon).then((icon) => post({ type: "notify", id: this.__id, title: this.title, body: this.body,
-        icon, tag: this.tag, requireInteraction: this.requireInteraction }));
+      const msg = { type: "notify", id: this.__id, title: this.title, body: this.body,
+        tag: this.tag, requireInteraction: this.requireInteraction };
+      if (!this.icon) { post(msg); return; }
+      // A one-shot port keeps even slow photos paired with their own card.
+      const { port1, port2 } = new MessageChannel();
+      post(msg, [port2]);
+      notificationIcon(this.icon).then(icon => {
+        port1.postMessage(live.get(this.__id) === this ? icon : null);
+        port1.close();
+      });
     }
     close() { if (live.delete(this.__id)) { post({ type: "close", id: this.__id }); this.__fire("close"); } }
     __fire(type) {
