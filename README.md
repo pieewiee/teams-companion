@@ -30,6 +30,12 @@ The client requires KDE Plasma 6, KWin, PipeWire with the PulseAudio interface, 
 
 Keep the repository in place. The launcher in `~/.local/bin` is a symbolic link to the project.
 
+## Excel desktop integration
+
+With the Microsoft 365 launcher installed at `~/.local/bin/ms365`, choose **Open in desktop app** for a SharePoint Online workbook. Teams Companion sends `ms-excel:` view and edit requests for direct HTTPS `.xlsx` paths on `<tenant>.sharepoint.com` to Excel. View requests use read-only mode. Excel handles sign-in and file access.
+
+For a direct workbook link, you can also right-click and select **In Microsoft Excel öffnen**. Normal browser links and system file associations stay unchanged. If the launcher is missing, the workbook URL opens in the browser.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
@@ -82,6 +88,7 @@ ELECTRON_RUN_AS_NODE=1 "$E" tests/link-title.js
 python3 -B tests/web-title.py
 ELECTRON_RUN_AS_NODE=1 "$E" tests/presenter-placement.js
 "$E" tests/call-windows.js
+"$E" tests/excel.js
 "$E" tests/share-sound.js
 ./tests/isolated.sh
 ```

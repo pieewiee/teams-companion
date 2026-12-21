@@ -7,6 +7,7 @@ const { randomUUID } = require("node:crypto");
 const fs = require("fs"), path = require("path");
 
 const { titleText, localTitle, linkFormats, publicTitle } = require("./link-title");
+const { workbookUrl, excelRequest } = require("./excel");
 const { teamsWebLink, teamsCallLink } = require("../extension/call-links");
 const browserTitle = url => localTitle(url, app.getPath("home"), app.getPath("appData"));
 
@@ -466,6 +467,25 @@ function chatWindow() { return chatDuringCall?.win || mainWin; }
 function toggle() { const w = chatWindow(); if (w.isVisible() && w.isFocused()) w.hide(); else show(w); }
 function unread() { const m = /^\((\d+)\)/.exec(mainWin.getTitle()); return m ? +m[1] : 0; }
 
+function openExcel({ url, readOnly }) {
+  const launcher = path.join(app.getPath("home"), ".local", "bin", "ms365");
+  const args = ["run", "excel", ...(readOnly ? ["/r"] : []), url];
+  const child = spawn(launcher, args, { stdio: "ignore", detached: true });
+  child.once("error", () => shell.openExternal(url));
+  child.once("exit", code => {
+    if (code && Notification.isSupported())
+      new Notification({ title: "Microsoft Teams", body: "Excel konnte die Arbeitsmappe nicht öffnen." }).show();
+  });
+  child.unref();
+}
+
+function teamsOrigin(url) {
+  try {
+    const origin = new URL(url).origin;
+    return origin === "https://teams.cloud.microsoft" || origin === "https://teams.microsoft.com";
+  } catch { return false; }
+}
+
 function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams und Anmelde-Popups bleiben in der App
   // Manche Teams-Aktionen navigieren direkt oder rufen window.open auf, ohne einen Link anzuklicken.
   function openCall(url) {
@@ -473,7 +493,24 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
     popout({ url });
     return true;
   }
-  wc.setWindowOpenHandler(({ url, frameName }) => {
+  // Desktop requests arrive as popups, direct navigation or a hidden frame.
+  // Handle them before the browser rules, without enabling generic openExternal.
+  function openWorkbook(url, source) {
+    const request = excelRequest(url);
+    if (!request || !teamsOrigin(wc.mainFrame.origin) || (source && !teamsOrigin(source))) return;
+    openExcel(request);
+  }
+  wc.on("will-frame-navigate", e => {
+    if (!/^ms-excel:/i.test(e.url)) return;
+    e.preventDefault();
+    openWorkbook(e.url, e.initiator?.origin);
+    if (child && e.isMainFrame && wc.getURL() === "about:blank") BrowserWindow.fromWebContents(wc)?.close();
+  });
+  wc.setWindowOpenHandler(({ url, frameName, referrer }) => {
+    if (/^ms-excel:/i.test(url)) {
+      openWorkbook(url, referrer?.url);
+      return { action: "deny" };
+    }
     if (openCall(url)) return { action: "deny" };
     // Teams' Anrufmonitor (hook.js, Document Picture-in-Picture): kleines Fenster, das über allem schwebt.
     // Der feste Titel sagt dem KWin-Skript, dass es im Vordergrund bleiben soll.
@@ -489,6 +526,7 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
           webPreferences: { preload: PRELOAD }, width: 920, height: 68, show: false, frame: false, transparent: true, resizable: false, skipTaskbar: true, hasShadow: false } };
       return { action: "deny" };
     }
+    if (TEST && url === "about:blank") return { action: "allow", overrideBrowserWindowOptions: { show: false } };
     if (url === "about:blank" || inApp(url)) return { action: "allow" };
     if (isWeb(url)) shell.openExternal(url);
     return { action: "deny" };
@@ -550,6 +588,8 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
     if (p.isEditable) t.push({ role: "cut" }, { role: "copy" }, { role: "paste" },
                              { label: "Paste as plain text", click: async () => wc.insertText(await clipboard.readText()) }, { role: "selectAll" });
     else if (p.selectionText) t.push({ role: "copy" });
+    const workbook = teamsOrigin(wc.mainFrame.origin) && workbookUrl(p.linkURL);
+    if (workbook) t.push({ label: "In Microsoft Excel öffnen", click: () => openExcel({ url: workbook }) });
     if (isWeb(p.linkURL)) t.push({ type: "separator" },
       { label: "Link kopieren", click: () => {
         const name = browserTitle(p.linkURL) || titleText(p.titleText, p.linkURL) || titleText(p.linkText, p.linkURL);
