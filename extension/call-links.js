@@ -3,7 +3,8 @@
 function teamsWebLink(value) {
   if (typeof value !== "string" || !value) return null;
   try {
-    const url = new URL(value.replace(/^msteams:\/{0,3}(?=(?:l|meet|v2|lm)\/)/i, "https://teams.microsoft.com/")
+    const url = new URL(value.replace(/^msteams:(?=https:\/\/)/i, "")
+                             .replace(/^msteams:\/{0,3}(?=(?:l|meet|v2|lm)\/)/i, "https://teams.microsoft.com/")
                              .replace(/^msteams:\/\//i, "https://"));
     if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
     if (url.hostname === "teams.live.com") return url;

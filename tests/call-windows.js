@@ -1,7 +1,7 @@
 // Ausführen mit ~/.local/share/teams-app/electron/electron tests/call-windows.js
 // Eigenes, leeres Profil und lokale HTML-Antworten. Es findet kein Anruf statt.
 process.on("uncaughtException", e => { console.error(e); process.exit(1); });
-const { app, protocol, BrowserWindow } = require("electron");
+const { app, protocol, BrowserWindow, dialog } = require("electron");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -14,7 +14,8 @@ for (const route of ["/l/meetup-join/19%3Aabc/0?context=%7B%7D", "/v2/meet/123?p
 assert.equal(teamsCallLink(base + "/dl/launcher/launcher.html?url=%2Fmeet%2F123%3Fp%3Da%252Bb"), base + "/meet/123?p=a%2Bb");
 assert.equal(teamsCallLink("msteams:///l/meetup-join/test/0"), base + "/l/meetup-join/test/0");
 assert.equal(teamsCallLink("msteams://teams.live.com/meet/123"), "https://teams.live.com/meet/123");
-for (const other of [base + "/l/chat/123/conversations?url=/meet/123", base + "/l/meeting/details", base + "/l/meetingrecap",
+assert.equal(teamsCallLink("msteams:" + base + "/meet/123?p=x"), base + "/meet/123?p=x");
+for (const other of ["msteams:https://example.org/meet/123", base + "/l/chat/123/conversations?url=/meet/123", base + "/l/meeting/details", base + "/l/meetingrecap",
   base + "/l/meetup-join/", base + ".example.org/meet/123", "https://login.microsoft.com/meet/123",
   "msteams://example.org/l/call/0/0", "http://teams.microsoft.com/meet/123", "not a link"]) {
   assert.equal(teamsCallLink(other), null);
@@ -47,6 +48,10 @@ const fixture = `<!doctype html><title>Chat</title><body style="padding-top:55px
 <script>
   window.started = [];
   window.previews = window.teams = window.calendar = 0;
+  // Wie Teams: Einspruch beim Schließen in Vorschau und Gespräch und während eine Nachricht gesendet wird.
+  addEventListener("beforeunload", e => {
+    if (!window.agrees && (window.sending || document.querySelector('[data-tid=calling-prejoin-join-button],#hangup-main-btn'))) e.preventDefault();
+  });
   addEventListener("message", e => {
     if (e.data?.func === "meeting.joinMeeting") window.calendar++;
   });
@@ -240,6 +245,52 @@ app.whenReady().then(async () => {
     w.close();
     await until(() => w.isDestroyed(), "Anruffenster schließen");
   }
+  // Schließen trotz Einspruch: Vorschau sofort, Gespräch nach Rückfrage, sendender Chat und Neuladen gar nicht.
+  const meeting = async () => {
+    const before = wins();
+    app.emit("second-instance", {}, ["teams", link]);
+    let w;
+    await until(() => (w = wins().find(x => !before.includes(x) && x.webContents.getURL() === link)) && ready(w), "Besprechungsfenster");
+    return w;
+  };
+  let w = await meeting();
+  await run(w, "preview()");
+  await sleep(150);
+  w.close();
+  await until(() => w.isDestroyed(), "Vorschau schließen");
+  w = await meeting();
+  await run(w, "begin('join')");
+  await until(() => run(w, 'document.title.startsWith("Anruf")'), "Gespräch");
+  let asked = 0, answer = 1;
+  const ask = dialog.showMessageBox;
+  dialog.showMessageBox = async () => { asked++; await sleep(60); return { response: answer }; };
+  w.webContents.reload();
+  await sleep(150);
+  assert.equal(asked, 0, "Neuladen fragt nicht");
+  assert.deepEqual(await run(w, "started"), ["join"], "Neuladen beendet das Gespräch");
+  w.close();
+  await sleep(150);
+  assert.equal(asked, 1);
+  assert.deepEqual(await run(w, "started"), ["join"], "Abbrechen behält das Gespräch");
+  // Die Anrufleiste fehlt kurz, Teams hält das Gespräch aber noch: Die App darf das Fenster nicht selbst schließen.
+  await run(w, "window.sending = true; document.getElementById('hangup-main-btn').remove()");
+  await until(() => run(w, '!document.title.startsWith("Anruf")'), "Anrufleiste fehlt");
+  await sleep(500);
+  assert(!w.isDestroyed(), "Laufendes Gespräch selbst geschlossen");
+  await run(w, "window.sending = false; begin('join')");
+  await until(() => run(w, 'document.title.startsWith("Anruf")'), "Anrufleiste wieder da");
+  answer = 0;
+  w.close();
+  await until(() => w.isDestroyed(), "Besprechung verlassen");
+  assert.equal(asked, 2, "Nur einmal fragen");
+  dialog.showMessageBox = ask;
+  await run(chat, "window.sending = true");
+  chat.close();
+  await sleep(150);
+  assert(!chat.isDestroyed(), "Eine Nachricht wird noch gesendet");
+  await run(chat, "window.sending = false");
+  console.log("OK – close button: preview, running call, message being sent");
+
   app.emit("second-instance", {}, ["teams", "https://example.org/l/chat/0/0"]);
   await sleep(120);
   assert.equal(main.webContents.getURL(), "https://teams.cloud.microsoft/", "Fremde Adresse ignorieren");
@@ -343,6 +394,7 @@ app.whenReady().then(async () => {
   assert.deepEqual(await run(main, "started"), ["join", "incoming"], "Keine automatische Bestätigung");
   if (visible) {
     assert(calendar.isVisible() && main.isFocused(), "Separates Fenster auch ohne Chatliste");
+    await run(main, "window.agrees = true");
     main.webContents.reload();
     await until(() => !calendar.isVisible(), "Neuladen beendet die Vorschau");
   }

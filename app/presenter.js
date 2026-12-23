@@ -31,7 +31,7 @@
     const set = (el, key, value) => {
       if (el.style.getPropertyValue(key) !== value) el.style.setProperty(key, value, "important");
     };
-    if (!compact) set(panel, "width", "max-content");
+    set(panel, "width", "max-content");      // Teams gibt zugeklappt feste 600 px vor
     set(panel, "box-sizing", "border-box");
     set(panel, "height", height + "px");
     set(panel, "min-height", height + "px");

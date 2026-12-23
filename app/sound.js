@@ -5,6 +5,8 @@
   const button = '#share-system-audio-button,[data-tid="share-system-audio-button"],[data-track-module-name="shareSystemAudioButton" i]';
   const toggle = '#system-audio-checkbox-id,[data-tid="system-audio-checkbox"],label[for="system-audio-checkbox-id"]';
   let state = null, toolbar = false, preference = null;
+  // Das Häkchen im Teilen-Menü gilt, solange das Menü offen ist, danach noch bis zum Ablauf.
+  const wanted = () => !!preference && (preference.box.isConnected || preference.until > Date.now());
   const control = el => el.control || el.querySelector('input,[role="switch"]') || el;
   const set = (el, name, value) => {
     if (el.getAttribute(name) !== String(value)) el.setAttribute(name, value);
@@ -59,7 +61,7 @@
     const box = control(el);
     if (state?.enabled) set(el, "data-tc-sound", "ready");
     else el.removeAttribute("data-tc-sound");
-    const checked = state ? on : preference?.box === box && preference.until > Date.now();
+    const checked = state ? on : preference?.box === box;
     if (box.matches("input")) box.checked = checked;
     set(box, "aria-checked", checked);
     set(box, "data-checked", checked);
@@ -67,8 +69,8 @@
   window.__tcSound = {
     paint,
     sync(next, panel = false) { state = next; toolbar = panel; preference = null; paint(); },
-    takePreference() {
-      const selected = !!preference && preference.until > Date.now();
+    takePreference(open) {                // open: nur, was im offenen Menü gerade angehakt ist
+      const selected = open ? !!preference?.box.isConnected && preference.box.checked !== false : wanted();
       preference = null;
       return selected;
     }

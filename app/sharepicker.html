@@ -1,10 +1,9 @@
 <!doctype html>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
 <title>Inhalte freigeben</title>
-<!-- Auswahl für die Bildschirmfreigabe, nach der Freigabeleiste des Windows-Clients (share-tray): Abschnitte
-     "Gesamter Bildschirm (n)" und "Fenster (n)" mit Vorschaubildern, ein Klick gibt frei. Die Liste kommt von
-     bin/teams-share-portal über main.js. Titel fremder Fenster werden nur als Text eingesetzt. -->
+<!-- Auswahlfenster für "Wechseln" und als Rückfall, wenn das Teilen-Menü von Teams keine Kacheln zeigt (share-tray.js).
+     Die Liste kommt von bin/teams-share-portal über main.js. -->
 <style>
   html, body { margin: 0; height: 100%; }
   body { font: 400 14px/20px var(--fontFamilyBase, "Segoe UI", system-ui, sans-serif); user-select: none; cursor: default;
@@ -19,64 +18,32 @@
   #sound::before { content: ""; display: block; width: 12px; height: 12px; background: currentColor; border-radius: 50% }
   #sound:checked { color: white; background: var(--colorBrandBackground, #5b5fc7); border-color: transparent }
   #sound:checked::before { transform: translateX(16px) }
-  #rdp { padding: 4px 20px; font-size: 12px; line-height: 16px }
-  #rdp input { vertical-align: middle; accent-color: var(--colorBrandBackground, #5b5fc7) }
   header span { flex: 1; }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
   header button { width: 32px; height: 32px; border-radius: 4px; -webkit-app-region: no-drag; display: flex; align-items: center; justify-content: center; }
   header button:hover { background: var(--colorNeutralBackground1Hover, #3d3d3d); }
   svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; }
   main { flex: 1; overflow-y: auto; padding: 0 20px 20px; }
-  h2 { font-weight: 600; font-size: 12px; line-height: 16px; color: var(--colorNeutralForeground3, #adadad); margin: 14px 0 8px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
-  .item { display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 6px; text-align: left;
-          border: 2px solid transparent; background: var(--colorNeutralBackground3, #141414); }
-  .item:hover, .item:focus-visible { border-color: var(--colorCompoundBrandStroke, #7f85f5); outline: 0; }
-  .item:disabled { opacity: .45; cursor: default; border-color: transparent; }
-  .pic { width: 100%; aspect-ratio: 16 / 10; border-radius: 4px; background: #000 center / contain no-repeat;
-         display: flex; align-items: center; justify-content: center; color: var(--colorNeutralForeground3, #adadad); font-size: 12px; }
-  .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; line-height: 16px; }
-  #empty { padding: 40px 0; text-align: center; color: var(--colorNeutralForeground3, #adadad); }
 </style>
 <header><span>Inhalte freigeben</span><label id="include" hidden title="Der Computerton ist stumm vorbereitet. Du kannst ihn auch später oben einschalten. Das teilt die gesamte Systemausgabe, auch bei einer Fensterfreigabe.">Sound einschließen<input id="sound" type="checkbox" role="switch"></label><button id="x" title="Schließen"></button></header>
-<label id="rdp" hidden><input type="checkbox" id="controls" checked> Freigabeleiste bei Remote Desktop anzeigen<br>
-Bei Bildschirmfreigabe bleiben oben 80 Pixel und an den anderen Rändern je 8 Pixel für die Bedienung frei. Einzelne Fenster werden vollständig geteilt.</label>
-<main id="main"><div id="empty">Wird geladen …</div></main>
+<main id="main"><div class="empty">Wird geladen …</div></main>
+<script src="share-list.js"></script>
 <script>
 "use strict";
 const main = document.getElementById("main"), sound = document.getElementById("sound");
-const el = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls || ""; if (text != null) e.textContent = text; return e; };
+{ const sheet = new CSSStyleSheet(); sheet.replaceSync(SHARE_CSS); document.adoptedStyleSheets = [sheet]; }
 { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"), p = document.createElementNS(s.namespaceURI, "path");
   s.setAttribute("viewBox", "0 0 16 16"); p.setAttribute("d", "M3.5 3.5l9 9M12.5 3.5l-9 9"); s.append(p); document.getElementById("x").append(s); }
 const cancel = () => tc.send({ type: "pick", id: "" });
 document.getElementById("x").onclick = cancel;
 addEventListener("keydown", (e) => { if (e.key === "Escape") cancel(); });
 
-function section(title, items, label) {
-  if (!items.length) return;
-  const grid = el("div", "grid");
-  items.forEach((x, i) => {
-    const b = el("button", "item"), pic = el("div", "pic", x.thumb ? null : x.dup ? "Titel doppelt" : x.min ? "Minimiert" : "Keine Vorschau");
-    if (x.thumb) pic.style.backgroundImage = `url("data:image/jpeg;base64,${x.thumb.replace(/[^A-Za-z0-9+/=]/g, "")}")`;
-    b.append(pic, el("div", "name", label(x, i)));
-    b.title = label(x, i);
-    b.disabled = !!x.dup;          // zwei Fenster mit gleichem Programm und Titel kann Plasma nicht unterscheiden
-    b.onclick = () => tc.send({ type: "pick", id: x.id, audio: sound.checked, controls: document.getElementById("controls").checked });
-    grid.append(b);
-  });
-  main.append(el("h2", "", `${title} (${items.length})`), grid);
-}
 tc.on((m) => {
   if (m.type !== "sources") return;
   for (const [k, v] of Object.entries(m.theme || {})) if (v) document.documentElement.style.setProperty("--" + k, v);
   document.getElementById("include").hidden = !m.audioRequested;
   sound.checked = !!m.audioRequested && !!m.includeSound;
-  document.getElementById("rdp").hidden = !m.screens?.some(s => s.name === "Virtual-Remote Monitor");
-  main.textContent = "";
-  section("Gesamter Bildschirm", m.screens || [], (x, i) => `Bildschirm ${i + 1}`);
-  section("Fenster", m.windows || [], (x) => x.title);
-  if (!main.childElementCount) main.append(el("div", "", "Nichts zum Freigeben gefunden."));
-  const first = main.querySelector(".item:not(:disabled)"); if (first) first.focus();
+  shareList(main, m, (id, controls) => tc.send({ type: "pick", id, audio: sound.checked, controls }))?.focus();
 });
 tc.send({ type: "picker-ready" });
 </script>

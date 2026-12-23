@@ -132,6 +132,14 @@ app.whenReady().then(async () => {
   await start();
   await until(() => panel.isVisible() && bar('!!document.querySelector("[data-tc-sound-toggle]:enabled")'), "sound control");
   assert.equal(await bar('document.querySelector("#share-system-audio-button").getClientRects().length'), 0);
+  // Collapsed, Teams sets a fixed width; the window follows the content instead.
+  const full = await bar("document.body.innerHTML");
+  await bar(`document.body.innerHTML='<div data-testid="presenter-toolbar-renderer-minimized" style="display:flex;width:600px">' +
+    '<button data-tid="presenter-toolbar-entry-point" style="flex:1 0 200px">Sharing</button></div>';true`);
+  await until(() => panel.getContentBounds().height === 50, "collapsed toolbar");
+  assert(panel.getContentBounds().width < 400, JSON.stringify(panel.getContentBounds()));
+  await bar("document.body.innerHTML=" + JSON.stringify(full) + ";true");
+  await until(() => panel.getContentBounds().height === 68, "expanded toolbar");
   await call("const ctx=new AudioContext(), meter=ctx.createAnalyser(); ctx.createMediaStreamSource(copy).connect(meter);" +
     "const peak=()=>{const b=new Float32Array(2048);meter.getFloatTimeDomainData(b);return Math.max(...b)};ctx.resume()");
   await bar('document.querySelector("[data-tc-sound-toggle]").click()');
@@ -217,6 +225,72 @@ app.whenReady().then(async () => {
   await until(() => localBar()?.isVisible(), "fallback next to an empty popup");
   await stop();
   late.destroy();
+  // Teams' own share menu shows the screens and windows themselves. One click shares, without our picker.
+  const world = code => main.webContents.executeJavaScriptInIsolatedWorld(999, [{ code }]);
+  await world("{const a=Element.prototype.attachShadow;Element.prototype.attachShadow=function(o){return window.shadow=a.call(this,o)}}true");
+  const openMenu = (go = true) => call(`document.body.innerHTML='<div id=menu tabindex=-1 style="width:420px;background:#292929">' +
+    '<label>Sound <input type=checkbox data-tid=system-audio-checkbox></label><div id=box><button data-tid=share-screen-window-or-tab>Screen</button></div>' +
+    '<button id=ppt>PowerPoint</button></div>'; window.clicks=0; menu.focus();
+    box.firstChild.onclick=()=>{clicks++; if(${go}) window.pending=navigator.mediaDevices.getDisplayMedia({video:true,audio:false})
+      .then(s=>{menu.remove();window.share=s;window.copy=s.clone();window.video=s.getVideoTracks()[0]})};true`);
+  const tiles = () => until(() => world("window.shadow?.host.isConnected && shadow.querySelectorAll('.item').length"), "tiles in the menu");
+  const choose = async selector => {
+    const { x, y } = await world(`(()=>{const r=shadow.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    for (const type of ["mouseDown", "mouseUp"])
+      main.webContents.sendInputEvent({ type, x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1 });
+  };
+  const noPicker = () => assert(!find(w => w.webContents.getURL().endsWith("/sharepicker.html")), "a second picker opened");
+  const peakNow = () => call("(()=>{const m=ctx.createAnalyser();ctx.createMediaStreamSource(copy).connect(m);window.peak2=()=>{const b=new Float32Array(2048);" +
+    "m.getFloatTimeDomainData(b);return Math.max(...b)}})();true");
+  for (const wanted of [false, true, null]) {      // null: Teams redraws its switch as off after the tick
+    await openMenu();
+    assert.equal(await tiles(), 2);
+    assert(await call("!window.find('Shared') && document.activeElement !== document.body"), "titles stay hidden, focus is in the menu");
+    assert(await call("!box.checkVisibility() && ppt.checkVisibility() && [...menu.children].every(e => !e.shadowRoot)"));
+    if (wanted !== false) await click(main, "[data-tid=system-audio-checkbox]");
+    if (wanted !== false) await until(() => call("menu.querySelector('input').checked"), "sound tick");
+    if (wanted === null) await call("menu.querySelector('input').checked = false");
+    await choose(".grid:last-child .item");
+    await until(() => call("!document.getElementById('menu')"), "share from the menu");
+    noPicker();
+    assert.equal(selected.at(-1), sampleId);
+    assert.equal(await call("clicks"), 1);
+    await peakNow();
+    if (wanted) await until(async () => await call("peak2()") > .05, "sound chosen in the menu");
+    else { await sleep(400); assert.equal(await call("peak2()"), 0); }
+    await stop();
+  }
+  const expectPicker = async label => {
+    await call("navigator.mediaDevices.getDisplayMedia({video:true}).catch(()=>{});true");
+    (await until(() => find(w => w.webContents.getURL().endsWith("/sharepicker.html") && w.isVisible()), label)).destroy();
+  };
+  await expectPicker("a choice counts only once");
+  // A choice Teams did not act on must not leak into a later request.
+  await openMenu(false);
+  await tiles();
+  // Push-to-talk (Ctrl+Space) must not share the preselected screen. Plain Space selects it.
+  const space = async modifiers => {
+    for (const type of ["keyDown", "char", "keyUp"]) main.webContents.sendInputEvent({ type, keyCode: "Space", modifiers });
+    await sleep(300);
+    return call("clicks");
+  };
+  assert.equal(await space(["control"]), 0, "push-to-talk shared the screen");
+  assert.equal(await space([]), 1, "keyboard selection");
+  await openMenu(false);
+  await tiles();
+  await choose(".grid .item");
+  await until(() => call("clicks === 1"), "choice handed to Teams");
+  const before = selected.length;
+  await openMenu(false);
+  await tiles();
+  await expectPicker("picker instead of an old choice");
+  assert.equal(selected.length, before);
+  // Without the service, Teams' own tile stays usable.
+  broken = "Sources";
+  await openMenu(false);
+  await until(() => call("box.checkVisibility() && menu.children.length === 3"), "original tile");
+  broken = "";
+  await call("menu.remove()");
   // If our own picker fails, the request goes on to the system picker.
   for (broken of ["Active", "Sources", "Select"]) {
     await call("window.pending=navigator.mediaDevices.getDisplayMedia({video:true,audio:false});true");

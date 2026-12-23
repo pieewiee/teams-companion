@@ -60,6 +60,16 @@ pactl load-module module-null-sink sink_name=Base sink_properties=device.descrip
 pactl set-default-sink Base
 timeout -k 3s 30s "$E" --ozone-platform=wayland --disable-gpu "$PWD/mic-arm.js"
 timeout -k 3s 60s "$E" --ozone-platform=wayland --disable-gpu "$PWD/sharing.js"
+
+# The real portal chain, on purpose without the KDE portal and its dialog.
+mkdir -p "$XDG_DATA_HOME/xdg-desktop-portal/portals" "$XDG_CONFIG_HOME/xdg-desktop-portal"
+printf '[portal]\nDBusName=org.freedesktop.impl.portal.desktop.teamsapp\nInterfaces=org.freedesktop.impl.portal.ScreenCast\nUseIn=KDE\n' \
+  > "$XDG_DATA_HOME/xdg-desktop-portal/portals/teamsapp.portal"
+printf '[preferred]\ndefault=none\norg.freedesktop.impl.portal.ScreenCast=teamsapp\n' > "$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
+python3 -B ../bin/teams-share-portal >"$HOME/share.log" 2>&1 &
+XDG_CURRENT_DESKTOP=KDE /usr/libexec/xdg-desktop-portal >"$HOME/portal.log" 2>&1 &
+for i in {1..60}; do busctl --user status org.freedesktop.portal.Desktop >/dev/null 2>&1 && break; sleep .1; done
+timeout -k 3s 45s "$E" --ozone-platform=wayland --disable-gpu "$PWD/share-portal.js" || { cat "$HOME/share.log" "$HOME/portal.log" >&2; exit 1; }
 pactl load-module module-remap-source master=Base.monitor source_name=MicA source_properties=device.description=MicA
 pactl set-default-source MicA
 pacat --client-name=teams-app --device=Base --playback --latency-msec=70 </dev/zero &

@@ -1,7 +1,7 @@
 // Microsoft Teams als eigenständige App: eigene Fenster, Tray, Pop-out-Chats, Anmeldung über den
 // Identity-Broker (Gerätenachweis), Bildschirmfreigabe. Die Teams-Skripte aus ../extension laufen per
 // preload.js in jeder Teams-Seite; die Benachrichtigungskarten zeigt toast.html.
-const { app, BrowserWindow, Tray, Menu, Notification, webContents, ipcMain, shell, session, desktopCapturer, globalShortcut, clipboard, ClipboardItem } = require("electron");
+const { app, BrowserWindow, Tray, Menu, Notification, dialog, webContents, ipcMain, shell, session, desktopCapturer, globalShortcut, clipboard, ClipboardItem } = require("electron");
 const { execFile, spawn } = require("child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("fs"), path = require("path");
@@ -169,7 +169,8 @@ ipcMain.on("toast", (e, m) => {
 });
 
 // ---------------------------------------------------------------- Bildschirmfreigabe: eigene Auswahl
-// Wie im Windows-Client wählt man in einem Teams-Fenster mit Vorschaubildern (sharepicker.html). Die Liste und
+// Wie im Windows-Client wählt man direkt im Teilen-Menü von Teams (share-tray.js). Beim Wechseln und als Rückfall
+// öffnet sich ein eigenes Fenster (sharepicker.html). Die Liste und
 // den Start ohne Plasma-Dialog besorgt der Dienst bin/teams-share-portal; hängt er nicht im Portal
 // (Active() falsch), bleibt es beim Plasma-Dialog.
 const shareSvc = (method, arg) => new Promise((res, rej) => execFile("busctl", ["--user", "--json=short", "--timeout=8", "call",
@@ -177,15 +178,18 @@ const shareSvc = (method, arg) => new Promise((res, rej) => execFile("busctl", [
   .concat(arg === undefined ? [] : ["s", arg]), { timeout: 10000, maxBuffer: 64 << 20 },
   (err, out) => { try { if (err) throw err; res(out.trim() ? JSON.parse(out).data[0] : null); } catch (e) { rej(e); } }));   // ohne Rückgabe: leer
 let pickWin = null, pickData = null, pickDone = null, selectTimer = null;
-async function pickSource(wc, audioRequested, includeSound) {     // → gewählter Eintrag, null (abgebrochen) oder undefined (eigene Auswahl nicht verfügbar)
-  let list;
+let shareMenu = null;              // Teilen-Menü von Teams: { frame, list, pick, until }
+async function shareSources() {    // → Bildschirme und Fenster mit Vorschaubild oder undefined (Dienst nicht verfügbar)
   try {
     if (!await shareSvc("Active")) throw new Error("Dienst hängt nicht im Portal");
-    list = JSON.parse(await shareSvc("Sources"));
+    return JSON.parse(await shareSvc("Sources"));
   } catch (e) {
-    log("Freigabe: eigene Auswahl nicht verfügbar, Plasma fragt:", String(e && e.message || e).slice(0, 200));
-    return undefined;
+    log("Freigabe: eigene Auswahl nicht verfügbar:", String(e && e.message || e).slice(0, 200));
   }
+}
+async function pickSource(wc, audioRequested, includeSound) {     // → gewählter Eintrag, null (abgebrochen) oder undefined (Plasma fragt)
+  const list = await shareSources();
+  if (!list) return undefined;
   pickData = Object.assign({ type: "sources", audioRequested, includeSound, theme: await themeOf(wc) }, list);
   if (pickWin && !pickWin.isDestroyed()) pickWin.destroy();
   const w = pickWin = new BrowserWindow({ parent: BrowserWindow.fromWebContents(wc), modal: !TEST, width: 720, height: 580, show: false,
@@ -194,7 +198,7 @@ async function pickSource(wc, audioRequested, includeSound) {     // → gewähl
     pickDone = (id, audio, controls) => {
       pickDone = null;
       if (!w.isDestroyed()) w.destroy();
-      const item = id && list.screens.concat(list.windows).find(x => x.id === id && !x.dup);
+      const item = id && list.screens.concat(list.windows).find(x => x.id === id);
       res(item ? { ...item, controls, audio: !!audioRequested && audio } : null);
     };
     w.on("closed", () => { if (pickDone) pickDone(""); });
@@ -442,7 +446,10 @@ async function shareStart(frame, forced, size, cropped = false, rebuild = false)
     if (title.startsWith("Teams-Freigabeleiste ")) attachGrip(w, () => title);
     else w.on("page-title-updated", (e) => e.preventDefault());
     if (title.startsWith("Teams-Freigaberahmen ")) w.setIgnoreMouseEvents(true);
-    w.once("ready-to-show", () => { if (!TEST) w.showInactive(); });
+    // Unter Last bleibt ready-to-show bei versteckten Fenstern manchmal aus. Dann kurz nach dem Laden zeigen.
+    Promise.race([new Promise(done => w.once("ready-to-show", done)),
+      new Promise(done => w.webContents.once("did-finish-load", () => setTimeout(done, 500)))])
+      .then(() => { if (!TEST && !w.isDestroyed()) w.showInactive(); });
     shareWins.push(w);
     return w;
   };
@@ -529,6 +536,7 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
     if (!request || !teamsOrigin(wc.mainFrame.origin) || (source && !teamsOrigin(source))) return;
     openExcel(request);
   }
+  if (child) wc.on("will-prevent-unload", e => { if (quitting) e.preventDefault(); });     // sonst hängt das Beenden
   wc.on("will-frame-navigate", e => {
     if (!/^ms-excel:/i.test(e.url)) return;
     e.preventDefault();
@@ -667,7 +675,27 @@ function createWindow(opts, url) {
   });
   w.on("page-title-updated", () => setTimeout(tint, 500));
   const id = w.webContents.id;
+  // Teams widerspricht dem Schließen (beforeunload) und überlässt die Rückfrage dem Browser. Electron fragt nicht,
+  // sondern lässt das Fenster stumm offen. Neuladen bleibt gesperrt, ebenso ein Chat, der gerade eine Nachricht sendet.
+  let closing = false, leaving = false, asking = null;
+  w.on("close", () => { closing = w !== mainWin; });       // das Hauptfenster wird nur versteckt
+  w.webContents.on("will-prevent-unload", async (e) => {
+    const p = info.get(id), close = closing;
+    closing = false;
+    if (p?.ending && !quitting) { p.ending = false; return; }      // die App hält das Gespräch für beendet, Teams nicht
+    if (quitting || leaving || (close && !inCall.has(id) && (p?.dedicated || p?.preview))) return e.preventDefault();
+    if (!close || !inCall.has(id) || asking) return;
+    asking = new AbortController();                         // schließt das Fenster vorher, verschwindet die Frage
+    const { response } = await dialog.showMessageBox(w, { type: "question", message: "Besprechung verlassen?",
+      detail: "Wenn du das Fenster schließt, verlässt du das Gespräch.", buttons: ["Verlassen", "Abbrechen"],
+      defaultId: 1, cancelId: 1, signal: asking.signal }).catch(() => ({}));
+    asking = null;
+    if (response !== 0 || w.isDestroyed()) return;
+    leaving = inCall.has(id);                               // inzwischen beendet: Teams' Einspruch gilt wieder
+    w.close();
+  });
   w.on("closed", () => {
+    asking?.abort();
     info.delete(id); inCall.delete(id);
     syncCallMic();
     if (shareFrame && shareFrame.isDestroyed()) shareEnd();
@@ -759,6 +787,7 @@ function callState(wc, active, fromUi) {
     if (p?.dedicated && wc !== mainWin.webContents) {
       p.endTimer = setTimeout(() => {
         if (wc.isDestroyed() || inCall.has(wc.id) || info.get(wc.id) !== p) return;
+        p.ending = true;
         BrowserWindow.fromWebContents(wc)?.close();
       }, fromUi ? 180 : 1200);
     }
@@ -907,6 +936,18 @@ ipcMain.handle("tc", async (e, msg) => {
       }
       else if (sameFrame(shareFrame, e.senderFrame)) { shareEnd(); refill(); log("Freigabe beendet"); }
       return;
+    case "share-sources": {              // Teams hat sein Teilen-Menü geöffnet. Eine frühere Wahl gilt damit nicht mehr.
+      if (e.senderFrame !== wc.mainFrame || !inApp(e.senderFrame.url)) return;
+      const mine = shareMenu = { frame: e.senderFrame };
+      return mine.list = await shareSources();
+    }
+    case "share-choose": {
+      const mine = shareMenu, item = sameFrame(mine?.frame, e.senderFrame) && mine.list?.screens.concat(mine.list.windows).find(x => x.id === msg.id);
+      if (!item) return;
+      const audio = await e.senderFrame.executeJavaScript("window.__tcSound?.takePreference(true) === true").catch(() => false);
+      Object.assign(mine, { pick: { ...item, controls: msg.controls !== false, audio }, until: Date.now() + 10000 });
+      return;
+    }
     case "title-for-url": {
       if (typeof msg.url !== "string" || msg.url !== (await clipboard.readText()).trim()) return { title: null };
       // Unter Wayland liefern Browser URL und Titel auch als UTF-16-Lesezeichen.
@@ -940,7 +981,7 @@ else app.whenReady().then(() => {
   PRELOAD = path.join(app.getPath("userData"), "preload.js");
   fs.writeFileSync(PRELOAD, fs.readFileSync(path.join(__dirname, "preload.js"), "utf8")
     .replace("__HOOK__", () => JSON.stringify(SOUND_JS + read("hook.js")))
-    .replace("__CONTENT__", () => ["call-links.js", "chat-dom.js", "content.js"].map(read).join("\n")));
+    .replace("__CONTENT__", () => ["call-links.js", "chat-dom.js", "content.js", "../app/share-list.js", "../app/share-tray.js"].map(read).join("\n")));
 
   const ses = session.defaultSession;
   const ALLOWED = new Set(["media", "notifications", "fullscreen", "display-capture", "clipboard-read",
@@ -962,9 +1003,11 @@ else app.whenReady().then(() => {
       // audioRequested gibt nur an, ob Chromium eine Tonspur liefern kann.
       // Ohne die Bestätigung in unserer Auswahl bleibt der Computerton aus.
       const job = changing && sameFrame(changing.frame, req.frame) ? changing : null;
-      const includeSound = !job && req.audioRequested && await req.frame.executeJavaScript(
+      const chosen = !job && shareMenu?.pick && sameFrame(shareMenu.frame, req.frame) && Date.now() < shareMenu.until ? shareMenu.pick : null;
+      if (chosen) { shareMenu = null; chosen.audio &&= req.audioRequested; }        // gilt für genau eine Freigabe
+      const includeSound = !chosen && !job && req.audioRequested && await req.frame.executeJavaScript(
         "window.__tcSound?.takePreference() === true").catch(() => false);
-      let pick = await pickSource(webContents.fromFrame(req.frame), !job && req.audioRequested, includeSound);
+      let pick = chosen || await pickSource(webContents.fromFrame(req.frame), !job && req.audioRequested, includeSound);
       if (pick === null || (job && job !== changing)) return cb({});                                  // in der eigenen Auswahl abgebrochen
       if (pick === undefined && TEST) return cb({ video: req.frame });   // Prüfung: die eigene Seite als Quelle
       if (pick) {

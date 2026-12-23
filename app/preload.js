@@ -25,7 +25,8 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
   // Die Web-App liest Übersteuerungen ihrer Einstellungen aus "tmp.settings"; damit zeichnet sie beides auch hier
   // (die Fenster dafür stellt main.js). fcmOverlayAllowList erlaubt ein eigenes Fenster nur für die Freigabeleiste.
   try {
-    const want = { calling: { enablePresenterToolbarV2: true, enableDraggablePresenterToolbar: true, enablePresenterBarVisualRefresh: true },
+    const want = { calling: { enablePresenterToolbarV2: true, enableDraggablePresenterToolbar: true, enablePresenterBarVisualRefresh: true,
+                              enableModernShareTray: false },     // share-tray.js setzt auf dem bisherigen Menü auf
                    core: { fcmOverlayAllowList: ["presentertoolbar"], enablePopoutWebCallMonitor: true } };
     const cur = JSON.parse(localStorage.getItem("tmp.settings") || "{}");
     for (const [cat, v] of Object.entries(want)) cur[cat] = Object.assign({}, cur[cat], v);

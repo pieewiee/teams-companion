@@ -15,7 +15,7 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 
 ## Installation
 
-The client requires KDE Plasma 6, KWin, PipeWire with the PulseAudio interface, `pactl`, `parec`, the KDE desktop portal, Python 3 with PyGObject, GStreamer with PipeWire support, KDE configuration tools, and `qdbus-qt6`. It has been tested with Electron 45.6.1 on Linux x86-64.
+The client requires KDE Plasma 6, KWin, PipeWire with the PulseAudio interface, `pactl`, `parec`, the KDE desktop portal, Python 3 with PyGObject and GdkPixbuf, KDE configuration tools, and `qdbus-qt6`. It has been tested with Electron 45.6.1 on Linux x86-64.
 
 **Before installing**, back up any custom settings in `~/.config/xdg-desktop-portal/kde-portals.conf`. The installer replaces this file, installs KWin rules, registers Teams links, enables autostart, and removes the legacy Teams Toast integration.
 
@@ -113,7 +113,9 @@ During a presentation, the client hides its notification cards and requests Do N
 
 When you share a full screen over KRdp with the toolbar enabled, the client crops 80 logical pixels from the top and 8 from each remaining edge to keep the controls and borders out of the shared image. Window shares retain the full window.
 
-The built-in picker uses the KDE desktop portal. If the integration is unavailable or fails, the system picker handles source selection.
+The Teams share menu lists your screens and windows with previews. One click starts sharing. If the tiles are missing, the original Teams entry opens a separate picker, which is also used for **Wechseln**.
+
+Sharing records exactly the window or display you choose, including minimized windows and windows with identical titles. This needs Plasma 6.8 or later. On older versions, or if the integration is unavailable or fails, the system picker handles source selection.
 
 ## Call windows and audio
 
@@ -131,7 +133,7 @@ The client leaves the pre-join screen alone. After a device change, a disconnect
 
 ## Local tests
 
-The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for pop-out chats, message hover, notifications, call window visibility and focus, clipboard and device tests. It simulates headset mute and gain events, manual overrides and simultaneous calls. It also checks overlapping windows, mouse input through the red border, and sound on a cloned track using a synthetic tone. It needs `kwin_wayland`, `kdialog`, `dbus-run-session`, WirePlumber and `pacat`.
+The tests use sample data and local HTML pages. The window tests require a graphical session. The last test starts a temporary KWin desktop and PipeWire server for pop-out chats, message hover, notifications, call window visibility and focus, clipboard and device tests. It simulates headset mute and gain events, manual overrides and simultaneous calls. It also checks overlapping windows, mouse input through the red border, and sound on a cloned track using a synthetic tone. Screen sharing runs through the real desktop portal. It needs `kwin_wayland`, `xdg-desktop-portal`, `kdialog`, `dbus-run-session`, WirePlumber and `pacat`.
 
 ```bash
 E="$HOME/.local/share/teams-app/electron/electron"
@@ -150,7 +152,7 @@ Set `CKEDITOR_BUILD` to the absolute path of a local CKEditor 5 Classic browser 
 
 - `app/` contains the Electron main process, preload scripts, sharing controls, and notifications.
 - `extension/` contains the Teams integration. The app loads `hook.js`, `call-links.js`, `chat-dom.js` and `content.js` at startup.
-- `bin/teams-share-portal` integrates screen and window selection with KDE.
+- `bin/teams-share-portal` lists screens and windows with previews and records the chosen one through KWin.
 - `kwin/` manages window placement.
 
 The repository also contains the legacy Edge extension and its systemd services. The Electron client runs without a separate browser extension. In the legacy native messaging template, `@HOME@` stands for the absolute path to the user's home directory.

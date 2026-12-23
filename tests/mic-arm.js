@@ -124,11 +124,21 @@ app.whenReady().then(async () => {
   const stream = JSON.parse(pulse("-f", "json", "list", "source-outputs")).find(s =>
     s.properties["application.name"] === "teams-app" && s.source ===
     JSON.parse(pulse("-f", "json", "list", "sources")).find(d => d.name === headset).index);
-  pulse("move-source-output", String(stream.index), "OtherMic");
+  // PipeWire moves the stream after pactl has returned and sometimes drops the
+  // request, so repeat it like app/audio.js does.
+  const move = async name => {
+    const target = JSON.parse(pulse("-f", "json", "list", "sources")).find(d => d.name === name).index;
+    let tries = 0;
+    await until(() => {
+      if (tries++ % 15 === 0) pulse("move-source-output", String(stream.index), name);
+      return JSON.parse(pulse("-f", "json", "list", "source-outputs")).find(s => s.index === stream.index)?.source === target;
+    }, "stream moved to " + name);
+  };
+  await move("OtherMic");
   await unchanged(10);
   volume(67);
   await unchanged(10);
-  pulse("move-source-output", String(stream.index), headset);
+  await move(headset);
   await unchanged(10);
   assert.equal(await page("muted"), true, "changing input drops unmute permission");
   await page('setMute(false); document.getElementById("hangup-main-btn").click(); mic.remove()');
