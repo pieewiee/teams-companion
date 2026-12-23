@@ -1,6 +1,6 @@
 // Run via isolated.sh only. Real Wayland stacking, Electron capture and PipeWire
 // audio. Two local pages stand in for the browser and the window covering it.
-const { app, BrowserWindow, desktopCapturer, protocol, session } = require("electron");
+const { app, BrowserWindow, desktopCapturer, Menu, protocol, session } = require("electron");
 const child = require("node:child_process");
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
@@ -21,7 +21,7 @@ async function until(check, label) {
   }
   throw Error("Timeout: " + label);
 }
-const run = w => str => w.webContents.executeJavaScript(str, true);
+const run = w => str => w.webContents.executeJavaScript(str, true).catch(e => { throw Error(e.message + "\n" + str.slice(0, 300)); });
 const find = test => BrowserWindow.getAllWindows().find(test);
 async function click(w, selector) {
   const pos = await run(w)('(() => {const r=document.querySelector(' + JSON.stringify(selector) +
@@ -69,6 +69,10 @@ child.execFile = function (cmd, args, opts, cb) {
   if (args[7] === broken) return setImmediate(() => cb(Error("mock")));
   setImmediate(() => cb(null, JSON.stringify({ data: [svc[args[7]]] })));
 };
+// promisify(execFile) in audio.js relies on this and only ever calls pactl.
+const { custom } = require("node:util").promisify;
+let pulseDown = false;
+child.execFile[custom] = (...args) => pulseDown ? Promise.reject(Error("pactl")) : exec[custom](...args);
 desktopCapturer.getSources = async () => {
   // The system picker must never inherit an earlier choice.
   if (broken) assert.equal(selected.at(-1), "", broken);
@@ -116,12 +120,14 @@ app.whenReady().then(async () => {
   const bar = run(panel);
   const html = '<div data-testid="presenter-toolbar-renderer-expanded-inner" style="display:flex"><div data-tid="ubar-toolbar-wrapper">' +
     '<button id="share-system-audio-button" disabled>Sound <span>Off</span></button></div></div>';
-  await bar('document.body.style="margin:0";document.body.innerHTML=' + JSON.stringify(html) +
-    ';window.restarts=0;document.onclick=()=>window.restarts++;true');
+  // Like Teams: document.write() wipes every listener the preload and earlier injections have set on the window.
+  const fill = w => run(w)("document.write(" + JSON.stringify('<!doctype html><html lang="en"><body style="margin:0">' + html) +
+    ");document.close();window.restarts=0;document.onclick=()=>window.restarts++;true");
+  await fill(panel);
   async function pick(selector) {
     const picker = await until(() => find(w => w.webContents.getURL().endsWith("/sharepicker.html") && w.isVisible()), "picker");
     await until(() => run(picker)('!!document.querySelector(".item")'), "sources");
-    assert.equal(await run(picker)('document.querySelector("#sound").checked'), false);
+    assert.notEqual(await run(picker)('document.querySelector("#sound")?.checked'), true);
     await click(picker, selector);
   }
   async function start() {
@@ -133,13 +139,17 @@ app.whenReady().then(async () => {
   await until(() => panel.isVisible() && bar('!!document.querySelector("[data-tc-sound-toggle]:enabled")'), "sound control");
   assert.equal(await bar('document.querySelector("#share-system-audio-button").getClientRects().length'), 0);
   // Collapsed, Teams sets a fixed width; the window follows the content instead.
-  const full = await bar("document.body.innerHTML");
   await bar(`document.body.innerHTML='<div data-testid="presenter-toolbar-renderer-minimized" style="display:flex;width:600px">' +
     '<button data-tid="presenter-toolbar-entry-point" style="flex:1 0 200px">Sharing</button></div>';true`);
   await until(() => panel.getContentBounds().height === 50, "collapsed toolbar");
   assert(panel.getContentBounds().width < 400, JSON.stringify(panel.getContentBounds()));
-  await bar("document.body.innerHTML=" + JSON.stringify(full) + ";true");
+  await bar("document.body.innerHTML=" + JSON.stringify(html) + ";true");
   await until(() => panel.getContentBounds().height === 68, "expanded toolbar");
+  // Expanded as well: no invisible strip that would push the toolbar off centre and swallow clicks.
+  const settled = () => until(async () => { const [left, right] = await edges(); return left + right === 20; }, "toolbar fills its window");
+  const edges = () => bar(`(()=>{const r=document.querySelector("[data-tc-panel]").getBoundingClientRect();return[r.left,innerWidth-r.right].map(Math.round)})()`);
+  await settled();
+  assert.deepEqual(await bar('[...document.querySelectorAll("[data-tc-tools] button")].map(b => b.innerText.trim())'), ["Sound", ""]);
   await call("const ctx=new AudioContext(), meter=ctx.createAnalyser(); ctx.createMediaStreamSource(copy).connect(meter);" +
     "const peak=()=>{const b=new Float32Array(2048);meter.getFloatTimeDomainData(b);return Math.max(...b)};ctx.resume()");
   await bar('document.querySelector("[data-tc-sound-toggle]").click()');
@@ -191,7 +201,42 @@ app.whenReady().then(async () => {
   for (const on of [true, false, true]) await sound(panel, "[data-tc-sound-toggle]", on);
   assert.equal(await bar("restarts"), 0);
   assert.equal(requests, 1, "sound switches requested another capture");
-  await click(panel, '[data-tc-tool="switch"]');
+  // Everything else sits in one menu behind the arrow. Record it instead of opening it.
+  const menu = async (w, label) => {
+    let items;
+    const build = Menu.buildFromTemplate;
+    Menu.buildFromTemplate = list => { items = list; return { popup: ({ callback }) => { shown = callback; } }; };
+    let shown;
+    await click(w, "[data-tc-tool]");
+    await until(() => shown, "toolbar menu");
+    Menu.buildFromTemplate = build;
+    const item = items.find(i => i.label === label);
+    assert(item, JSON.stringify(items.map(i => i.label)));
+    item.click();
+    shown();                                // the click arrives before or after the menu has closed
+    return items;
+  };
+  const picture = 'document.querySelector("[data-tc-tools] img").checkVisibility()';
+  pulseDown = true;                         // the menu must open without the sound server
+  await menu(panel, "Show the outgoing picture");
+  pulseDown = false;
+  await until(() => bar(picture), "preview");
+  await settled();
+  assert.equal((await menu(panel, "Show the outgoing picture")).find(i => i.type === "checkbox").checked, true);
+  await until(async () => !await bar(picture), "preview hidden");
+  await settled();
+  await bar('document.documentElement.lang = "de"');
+  await until(() => bar('document.querySelector("[data-tc-sound-toggle]").innerText.trim() === "Ton"'), "German label");
+  await menu(panel, "Fenster oder Bildschirm wechseln …");
+  await until(() => find(w => w.webContents.getURL().endsWith("/sharepicker.html") && w.isVisible()), "picker from the menu");
+  await call("window.frames = 0; window.probe = copy.getVideoTracks()[0].clone(); window.reader = new MediaStreamTrackProcessor({ track: probe }).readable.getReader();" +
+    "(async () => { for (let r; !(r = await reader.read()).done; frames++) r.value.close(); })(); true");
+  await sleep(250);
+  const held = await call("frames");
+  await run(sample)("document.body.append(Object.assign(document.createElement('p'), { textContent: 'changed' }))");
+  await sleep(300);
+  assert.equal(await call("frames"), held, "the old source stays frozen while choosing the next one");
+  await call("reader.cancel(); probe.stop(); true");
   await pick(".grid .item");
   await until(() => panel.isVisible() && panel.getTitle().includes("Virtual-0"), "screen selected");
   await until(() => find(w => w.isVisible() && w.getTitle().startsWith("Teams-Freigaberahmen Virtual-0 ")), "screen frame");
@@ -215,9 +260,16 @@ app.whenReady().then(async () => {
   await start();
   await sleep(1900);
   assert(!localBar() && !late.isVisible(), "local toolbar flashed before the original");
-  await run(late)('document.body.style="margin:0";document.body.innerHTML=' + JSON.stringify(html) + ";true");
+  await fill(late);
   await until(() => late.isVisible(), "late original toolbar");
   assert(!localBar());
+  await sleep(300);
+  await click(late, "[data-tc-sound-toggle]");
+  await until(() => run(late)('document.querySelector("[data-tc-sound-toggle]").getAttribute("aria-pressed") === "true"'), "sound after a late start");
+  await run(late)('window.moved = []; const set = Object.getOwnPropertyDescriptor(Document.prototype, "title").set;' +
+    'Object.defineProperty(document, "title", { configurable: true, set(v) { moved.push(v); set.call(this, v); } }); true');
+  await click(late, "[data-tc-grip]");
+  await until(async () => (await run(late)("moved")).join() === "tc-grip-down,tc-grip-up", "toolbar grip");
   await stop();
   // An empty popup must not leave the user without a stop button.
   await run(late)('document.body.innerHTML="";true');
@@ -228,8 +280,8 @@ app.whenReady().then(async () => {
   // Teams' own share menu shows the screens and windows themselves. One click shares, without our picker.
   const world = code => main.webContents.executeJavaScriptInIsolatedWorld(999, [{ code }]);
   await world("{const a=Element.prototype.attachShadow;Element.prototype.attachShadow=function(o){return window.shadow=a.call(this,o)}}true");
-  const openMenu = (go = true) => call(`document.body.innerHTML='<div id=menu tabindex=-1 style="width:420px;background:#292929">' +
-    '<label>Sound <input type=checkbox data-tid=system-audio-checkbox></label><div id=box><button data-tid=share-screen-window-or-tab>Screen</button></div>' +
+  const openMenu = (go = true, native = true) => call(`document.body.innerHTML='<div id=menu tabindex=-1 style="width:420px;background:#292929">' +
+    '${native ? "<label>Sound <input type=checkbox data-tid=system-audio-checkbox></label>" : ""}<div id=box><button data-tid=share-screen-window-or-tab>Screen</button></div>' +
     '<button id=ppt>PowerPoint</button></div>'; window.clicks=0; menu.focus();
     box.firstChild.onclick=()=>{clicks++; if(${go}) window.pending=navigator.mediaDevices.getDisplayMedia({video:true,audio:false})
       .then(s=>{menu.remove();window.share=s;window.copy=s.clone();window.video=s.getVideoTracks()[0]})};true`);
@@ -260,6 +312,24 @@ app.whenReady().then(async () => {
     else { await sleep(400); assert.equal(await call("peak2()"), 0); }
     await stop();
   }
+  // The web version has no sound switch of its own, so ours appears. It starts off every time.
+  for (const wanted of [true, false]) {
+    await openMenu(true, false);
+    await tiles();
+    assert.equal(await world("shadow.querySelector('#sound').checked"), false);
+    if (wanted) await choose("#sound");
+    if (wanted) await until(() => world("shadow.querySelector('#sound').checked"), "own sound switch");
+    await choose(".grid:last-child .item");
+    await until(() => call("!document.getElementById('menu')"), "share with own switch");
+    noPicker();
+    await peakNow();
+    if (wanted) await until(async () => await call("peak2()") > .05, "sound from the own switch");
+    else { await sleep(400); assert.equal(await call("peak2()"), 0); }
+    await stop();
+  }
+  await openMenu(false);
+  await tiles();
+  assert.equal(await world("shadow.querySelector('#sound')"), null, "two sound switches");
   const expectPicker = async label => {
     await call("navigator.mediaDevices.getDisplayMedia({video:true}).catch(()=>{});true");
     (await until(() => find(w => w.webContents.getURL().endsWith("/sharepicker.html") && w.isVisible()), label)).destroy();

@@ -1,6 +1,7 @@
 // Wird im Originalfenster und in der lokalen Freigabeleiste ausgeführt.
 // Das Windows-Layout mit Griff, Steuerelementen und Pin bleibt Teams überlassen.
 (() => {
+  const de = /^de/i.test(document.documentElement.lang);
   const local = document.getElementById("bar")?.getAttribute("role") === "toolbar" && location.protocol === "file:";
   const entry = document.querySelector('[data-tid="presenter-toolbar-entry-point"]');
   const controls = document.querySelector('[data-tid="ubar-toolbar-wrapper"]');
@@ -22,7 +23,7 @@
       const grip = originalGrip || document.createElement("button");
       if (!originalGrip) { grip.type = "button"; panel.prepend(grip); }
       grip.dataset.tcGrip = "";
-      grip.title = "Freigabeleiste verschieben";
+      grip.title = de ? "Freigabeleiste verschieben" : "Move the toolbar";
       grip.setAttribute("aria-label", grip.title);
       // Auch bei abgeschaltetem Teams-Symbol bleibt ein erkennbarer Griff.
       if (!grip.querySelector("svg")) grip.textContent = "⠿";
@@ -56,65 +57,54 @@
       if (icon) { set(icon, "width", "22px"); set(icon, "height", "22px"); }
     }
   }
-  // Inline tools stay inside the protected strip on a remote display.
+  // Wie Teams bei Kamera und Mikrofon: ein Schalter für den Ton und daneben ein Pfeil für alles Weitere (Menü in main.js).
   if (!compact && !panel.querySelector("[data-tc-tools]")) {
-    const group = document.createElement("div");
-    group.dataset.tcTools = "";
-    group.style.cssText = "display:flex;align-items:center;gap:2px;margin:0 4px;flex:none";
-    for (const [action, label, icon] of [
-      ["switch", "Wechseln", "M3 4h18v13H3z M9 21h6M12 17v4M7 10h10l-3-3M17 11H7l3 3"],
-      ["preview", "Vorschau", "M2 12Q12 -3 22 12Q12 27 2 12ZM9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"],
-      ["sound", "Sound aus", "M3 9h4l6-5v16l-6-5H3zM16 8q4 4 0 8M19 5q6 7 0 14"],
-      ["audio", "Tonquelle", "M4 10v4M8 5v14M12 2v20M16 7v10M20 9v6"]
-    ]) {
-      if (local && action === "sound") continue; // sharebar.html hat bereits einen Schalter
-      const b = document.createElement("button");
+    const ns = "http://www.w3.org/2000/svg";
+    const button = (size, width, ...lines) => {
+      const b = document.createElement("button"), svg = document.createElementNS(ns, "svg");
       b.type = "button";
-      if (action === "sound") b.dataset.tcSoundToggle = "";
-      else b.dataset.tcTool = action;
-      b.title = action === "sound" ? "Computerton einschalten" : action === "audio" ? "Ton einer Anwendung oder gesamten Computerton teilen" :
-        action === "preview" ? "Live-Vorschau ein- oder ausblenden" : "Fenster oder Bildschirm wechseln";
-      b.setAttribute("aria-label", b.title);
-      b.style.cssText = "cursor:pointer;display:grid;place-items:center;align-content:center;gap:3px;border:0;border-radius:6px;padding:0 6px;min-width:60px;height:54px;color:inherit;background:transparent;font:12px/16px system-ui";
+      b.style.cssText = `cursor:pointer;display:grid;place-items:center;align-content:center;border:0;border-radius:4px;padding:0;min-width:${width}px;height:42px;color:inherit;background:transparent;font:10px/14px var(--fontFamilyBase,"Segoe UI",system-ui,sans-serif)`;
       b.onmouseenter = () => b.style.background = "rgba(128,128,128,.18)";
       b.onmouseleave = () => b.style.background = "transparent";
-      const ns = "http://www.w3.org/2000/svg";
-      const svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
-      for (const [key,value] of Object.entries({ viewBox:"0 0 24 24", width:22, height:22,
-          fill:"none", stroke:"currentColor", "stroke-width":1.5, "stroke-linecap":"round", "stroke-linejoin":"round" }))
-        svg.setAttribute(key, value);
-      path.setAttribute("d", icon);
-      svg.appendChild(path);
-      if (action === "sound") {
-        const slash = document.createElementNS(ns, "path");
-        slash.setAttribute("d", "M2 2l20 20");
-        svg.appendChild(slash);
-        b.style.minWidth = "84px";
-      }
-      const text = document.createElement("span");
-      text.textContent = label;
-      b.append(svg, text);
-      if (action === "preview") {
-        const image = document.createElement("img");
-        image.style.cssText = "display:none;width:96px;height:52px;object-fit:contain;background:#111;border-radius:4px";
-        image.alt = "Gesendetes Bild";
-        b.appendChild(image);
-        window.__tcPreview = url => {
-          if (url) image.src = url;
-          else image.removeAttribute("src");
-          image.style.display = url ? "block" : "none";
-          svg.style.display = text.style.display = url ? "none" : "block";
-          b.setAttribute("aria-pressed", String(!!url));
-          if (local) window.dispatchEvent(new Event("resize"));
-        };
-      }
-      group.appendChild(b);
+      svg.style.cssText = `width:${size}px;height:${size}px`;
+      for (const [key, value] of Object.entries({ viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+        "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": true })) svg.setAttribute(key, value);
+      for (const d of lines) svg.appendChild(document.createElementNS(ns, "path")).setAttribute("d", d);
+      b.append(svg);
+      return b;
+    };
+    const group = document.createElement("div"), image = document.createElement("img");
+    image.alt = "";
+    group.dataset.tcTools = "";
+    group.style.cssText = "display:flex;align-items:center;margin:0 4px;flex:none";
+    image.style.cssText = "display:none;width:78px;height:44px;margin-right:4px;object-fit:contain;background:#111;border-radius:4px";
+    window.__tcPreview = url => {
+      if (url) image.src = url;
+      else image.removeAttribute("src");
+      image.style.display = url ? "block" : "none";
+      if (local) window.dispatchEvent(new Event("resize"));
+    };
+    group.append(image);
+    if (!local) {                                  // sharebar.html hat bereits einen Schalter
+      const sound = button(20, 48, "M3 9h4l6-5v16l-6-5H3zM16 8q4 4 0 8M19 5q6 7 0 14", "M2 2l20 20");
+      sound.dataset.tcSoundToggle = "";
+      sound.append(document.createElement("span"));
+      group.append(sound);
     }
-    if (local) panel.insertBefore(group, document.getElementById("stop"));
+    const more = button(12, 24, "M4 8l8 8 8-8");
+    more.dataset.tcTool = "menu";
+    more.setAttribute("aria-haspopup", "menu");
+    group.append(more);
+    if (local) document.getElementById("sound").after(group);
     else {
-      panel.appendChild(group);
+      panel.insertBefore(group, [...panel.children].find(e => e.matches('[data-tid="presenter-toolbar-pin-button"]')) || null);
       window.__tcSound.paint();
     }
+  }
+  const more = panel.querySelector("[data-tc-tool]");
+  if (more) {
+    more.title = de ? "Quelle wechseln, Vorschau und Tonquelle" : "Change source, preview and sound source";
+    more.setAttribute("aria-label", more.title);
   }
   if (!window.__tcGripInstalled) {
     window.__tcGripInstalled = true;

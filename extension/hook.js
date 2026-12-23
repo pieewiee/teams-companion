@@ -330,7 +330,7 @@
       if (window.__tcPresentation === controls) delete window.__tcPresentation;
     }
     const controls = {
-      hold(value) { hold = value; },
+      hold(value) { if (!switching) hold = value; },      // das Menü schließt nach dem Klick auf "wechseln"
       preview() {
         if (!last || closed) return null;
         const canvas = document.createElement("canvas");

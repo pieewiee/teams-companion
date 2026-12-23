@@ -108,7 +108,7 @@ app.whenReady().then(async () => {
   await until(() => call("share.getVideoTracks()[0].readyState === 'ended'"), "end with the window");
   await stop();
 
-  const screen = await choose(([title]) => title === "Bildschirm 1");
+  const screen = await choose(([title]) => title === "Screen 1");
   assert.equal(screen.result, "ok");
   assert.deepEqual((await streamed()).slice(1), [1366, 768]);
   await stop();

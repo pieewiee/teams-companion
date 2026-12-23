@@ -1,7 +1,7 @@
 // Im Teams-Fenster und im separat gerenderten Presenter. Die Desktop-Schaltfläche
 // versucht sonst, einen Audiotreiber zu installieren, den es hier nicht gibt.
 (() => {
-  if (window.__tcSound) return;
+  if (window.__tcSound) return window.__tcSound.listen();
   const button = '#share-system-audio-button,[data-tid="share-system-audio-button"],[data-track-module-name="shareSystemAudioButton" i]';
   const toggle = '#system-audio-checkbox-id,[data-tid="system-audio-checkbox"],label[for="system-audio-checkbox-id"]';
   let state = null, toolbar = false, preference = null;
@@ -13,9 +13,12 @@
   };
   function paint() {
     const on = !!state?.on;
-    const hint = state?.busy ? "Computerton wird verbunden …" : state?.error ? "Computerton nicht verfügbar – erneut versuchen"
-      : !state?.enabled ? "Computerton ist nicht verfügbar"
-      : state?.appSelected ? (state.appId ? "Anwendungston ausschalten" : "Anwendungston einschalten") : on ? "Computerton ausschalten" : "Computerton einschalten (gesamte Systemausgabe)";
+    const de = /^de/i.test(document.documentElement.lang);
+    const hint = state?.busy ? (de ? "Computerton wird verbunden …" : "Connecting computer sound…")
+      : state?.error ? (de ? "Computerton nicht verfügbar – erneut versuchen" : "Computer sound not available – try again")
+      : !state?.enabled ? (de ? "Computerton ist nicht verfügbar" : "Computer sound is not available")
+      : state?.appSelected ? (de ? "Anwendungston " + (state.appId ? "ausschalten" : "einschalten") : "Turn app sound " + (state.appId ? "off" : "on"))
+      : on ? (de ? "Computerton ausschalten" : "Turn computer sound off") : (de ? "Computerton einschalten (gesamte Systemausgabe)" : "Turn computer sound on (everything you hear)");
     const own = toolbar && document.querySelector("[data-tc-sound-toggle]");
     for (const b of document.querySelectorAll(button + ",[data-tc-sound-toggle]")) {
       if (!state && !toolbar) continue;
@@ -34,8 +37,7 @@
       set(b, "title", hint);
       if (b === own) {
         b.disabled = !state?.enabled;
-        const label = state?.busy ? "Verbinden …" : state?.error ? "Erneut versuchen" :
-          (state?.appSelected ? "App-Ton" : "Sound") + (on ? " an" : " aus");
+        const label = de ? "Ton" : "Sound";           // den Zustand zeigen Strich und Linie, wie bei Mikrofon und Kamera
         const text = b.querySelector("span");
         if (text.textContent !== label) text.textContent = label;
         b.querySelector("path:last-child").style.display = on ? "none" : "";
@@ -68,6 +70,7 @@
   }
   window.__tcSound = {
     paint,
+    listen() { window.addEventListener("click", click, true); },      // nach document.write() in der Teams-Leiste erneut nötig
     sync(next, panel = false) { state = next; toolbar = panel; preference = null; paint(); },
     takePreference(open) {                // open: nur, was im offenen Menü gerade angehakt ist
       const selected = open ? !!preference?.box.isConnected && preference.box.checked !== false : wanted();
@@ -75,12 +78,12 @@
       return selected;
     }
   };
-  window.addEventListener("click", e => {
+  function click(e) {
     const el = e.target.closest?.(toggle);
     const b = e.target.closest?.(button + ",[data-tc-sound-toggle]");
     if (!el && !b) return;
     e.preventDefault();
-    e.stopImmediatePropagation();
+    e.stopPropagation();                  // nicht "Immediate": preload.js hört am selben Fenster auf den echten Klick
     if (e.isTrusted && !state && el && !toolbar) {
       const box = control(el);
       if (!box.disabled && box.getAttribute("aria-disabled") !== "true")
@@ -88,5 +91,6 @@
     }
     // Ein abgebrochener Checkbox-Klick setzt checked nach dem Listener zurück.
     setTimeout(paint, 0);
-  }, true);
+  }
+  window.__tcSound.listen();
 })();

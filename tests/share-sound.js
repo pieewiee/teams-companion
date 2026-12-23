@@ -12,7 +12,7 @@ app.commandLine.appendSwitch("mute-audio");
 const read = file => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
 
 app.whenReady().then(async () => {
-  protocol.handle("https", () => new Response(`<!doctype html>
+  protocol.handle("https", () => new Response(`<!doctype html><html lang="de">
     <input type="checkbox" data-tid="system-audio-checkbox">
     <button id="share-system-audio-button">Sound<span>Off</span></button>`,
     { headers: { "Content-Type": "text/html" } }));

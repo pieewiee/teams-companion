@@ -24,7 +24,7 @@ if (window === top) {
     root.adoptedStyleSheets = [sheet];
     const wait = document.createElement("div");
     wait.className = "empty";
-    wait.textContent = "Wird geladen …";
+    wait.textContent = /^de/i.test(document.documentElement.lang) ? "Wird geladen …" : "Loading…";
     main.append(wait);
     root.append(main);
     box.before(mine);
@@ -39,10 +39,12 @@ if (window === top) {
         return;
       }
       let chosen = false;
-      const first = shareList(main, list, async (id, controls, e) => {
+      // Im Web fehlt der Tonschalter von Teams. Blendet Teams ihn doch ein, gilt seiner (sound.js).
+      if (!document.querySelector('#system-audio-checkbox-id,[data-tid="system-audio-checkbox"]')) list.sound = false;
+      const first = shareList(main, list, async (id, options, e) => {
         if (!e.isTrusted || chosen || e.ctrlKey) return;       // Strg+Leertaste ist in Teams die Sprechtaste
         chosen = true;
-        await ipcRenderer.invoke("tc", { type: "share-choose", id, controls }).catch(() => {});  // sonst öffnet sich das Auswahlfenster
+        await ipcRenderer.invoke("tc", { type: "share-choose", id, ...options }).catch(() => {});  // sonst öffnet sich das Auswahlfenster
         next.click();
         setTimeout(() => { chosen = false; }, 1000);       // nach einem Fehlschlag aus dem Chat bleibt das Menü offen
       });

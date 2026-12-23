@@ -97,6 +97,7 @@ const TOKENS = ["fontFamilyBase", "colorNeutralForegroundStaticInverted", "color
   "colorNeutralBackground3", "colorNeutralForeground1", "colorNeutralForeground3", "colorNeutralStroke2", "colorCompoundBrandStroke"];
 const THEME_JS = `(() => { const s = getComputedStyle(document.querySelector(".fui-FluentProvider") || document.body), o = {};
   for (const k of ${JSON.stringify(TOKENS)}) o[k] = s.getPropertyValue("--" + k).trim(); return o; })()`;
+const langOf = (wc) => wc.executeJavaScript("document.documentElement.lang").then(String, () => "");
 const themeOf = (wc) => Promise.race([wc.executeJavaScript(THEME_JS), new Promise((r) => setTimeout(r, 500))]).catch(() => null);
 const dnd = () => new Promise((res) => execFile("busctl", ["--user", "get-property", "org.freedesktop.Notifications",
   "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Inhibited"], { timeout: 2000 },
@@ -190,7 +191,7 @@ async function shareSources() {    // → Bildschirme und Fenster mit Vorschaubi
 async function pickSource(wc, audioRequested, includeSound) {     // → gewählter Eintrag, null (abgebrochen) oder undefined (Plasma fragt)
   const list = await shareSources();
   if (!list) return undefined;
-  pickData = Object.assign({ type: "sources", audioRequested, includeSound, theme: await themeOf(wc) }, list);
+  pickData = Object.assign({ type: "sources", sound: audioRequested ? !!includeSound : null, theme: await themeOf(wc), lang: await langOf(wc) }, list);
   if (pickWin && !pickWin.isDestroyed()) pickWin.destroy();
   const w = pickWin = new BrowserWindow({ parent: BrowserWindow.fromWebContents(wc), modal: !TEST, width: 720, height: 580, show: false,
     frame: false, resizable: false, icon: ICON, webPreferences: { preload: path.join(__dirname, "toast-preload.js") } });
@@ -257,7 +258,7 @@ function stopAppAudio() {
 async function chooseAudio(stream, frame) {
   if (frame !== shareFrame || frame.isDestroyed() || audioRequest) return;
   if (stream && !(await applications()).some(a => a.id === stream.id && a.label === stream.label)) {
-    if (frame === shareFrame) await audioMenu(frame, ownerBar());
+    if (frame === shareFrame) await toolMenu(frame, ownerBar());
     return;
   }
   if (frame !== shareFrame || frame.isDestroyed()) return;
@@ -282,17 +283,23 @@ async function chooseAudio(stream, frame) {
   audioCapture = { id, stop, stream: stream.id };
 }
 function ownerBar() { return teamsBar?.readyForShare ? teamsBar : presenterBar; }
-async function audioMenu(frame, owner) {
-  const sources = await applications();
+async function toolMenu(frame, owner) {      // der Pfeil neben dem Ton-Schalter der Leiste
+  const [sources, lang] = await Promise.all([
+    applications().catch((e) => { log("Tonquellen nicht lesbar:", e.message); return []; }),      // Wechseln und Vorschau gehen auch ohne
+    langOf(owner.webContents)]), de = /^de/i.test(lang);
   if (frame !== shareFrame || !owner || owner.isDestroyed()) return;
   const option = (label, stream) => ({
     label: label.replace(/&/g, "&&"), type: "checkbox",
     checked: stream ? audioCapture?.stream === stream.id : !!presenterState?.sound?.on && !audioCapture,
     click: () => chooseAudio(stream, frame).catch(() => log("Tonquelle nicht verfügbar"))
   });
-  const items = [{ label: "Ton jetzt teilen", enabled: false }, option("Gesamter Computerton", null),
-    { type: "separator" }, ...sources.map(s => option(s.label, s))];
-  if (!sources.length) items.push({ label: "Keine andere App spielt Ton ab", enabled: false });
+  const items = [
+    { label: de ? "Fenster oder Bildschirm wechseln …" : "Share a different window or screen…",
+      click: () => switchSource(frame).catch(() => log("Quelle konnte nicht gewechselt werden")) },
+    { label: de ? "Gesendetes Bild anzeigen" : "Show the outgoing picture", type: "checkbox", checked: !!previewTimer, click: () => preview(frame, owner) },
+    { type: "separator" }, { label: de ? "Ton teilen von" : "Share sound from", enabled: false },
+    option(de ? "Gesamter Computer" : "Whole computer", null), ...sources.map(s => option(s.label, s))];
+  if (!sources.length) items.push({ label: de ? "Keine andere App spielt Ton ab" : "No other app is playing sound", enabled: false });
   await frame.executeJavaScript("window.__tcPresentation?.hold(true)");
   const resume = () => {
     if (!frame.isDestroyed()) frame.executeJavaScript("window.__tcPresentation?.hold(false)").catch(() => {});
@@ -349,9 +356,7 @@ ipcMain.on("tc-share-tool", (e, action) => {
   const frame = shareFrame;
   if (!owner || !frame || frame.isDestroyed() || changing ||
       !(owner === presenterBar || (owner === teamsBar && owner.readyForShare))) return;
-  if (action === "switch") switchSource(frame).catch(() => log("Quelle konnte nicht gewechselt werden"));
-  if (action === "preview") preview(frame, owner);
-  if (action === "audio") audioMenu(frame, owner).catch(() => log("Tonquellen nicht verfügbar"));
+  if (action === "menu") toolMenu(frame, owner).catch(e => log("Menü der Leiste:", String(e?.message || e).slice(0, 200)));
 });
 
 let audioRequest = null;
@@ -584,7 +589,6 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
       w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0`);
       teamsBar = w; w.opener = wc;
       // 68 px plus 8 px oberer Abstand bleiben innerhalb des geschützten RDP-Streifens.
-      // Für die aufgeklappte Leiste genug Platz lassen, damit Beschriftungen nicht umbrechen.
       let last = "", busy = false;
       const timer = setInterval(async () => {
         if (w.isDestroyed()) return clearInterval(timer);
@@ -593,11 +597,12 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
         const sound = presenterState?.sound;
         const audio = { enabled: !!sound?.enabled, on: !!sound?.on, busy: !!sound?.busy, error: !!sound?.error, appId: !!sound?.appId, appSelected: !!sound?.appSelected };
         const sync = "window.__tcSound.sync(" + JSON.stringify(audio) + ", true);";
+        w.webContents.send("tc-listen");
         const m = await w.webContents.executeJavaScript(SOUND_JS + sync + BAR_FIT_JS).catch(() => null);
         busy = false;
         if (!m || w.isDestroyed() || teamsBar !== w || !shareFrame) return;
-        const size = m.compact ? [Math.min(620, Math.max(320, m.width + 20)), 50]
-                               : [Math.min(1280, Math.max(920, m.width + 20)), 68];
+        // So breit wie der Inhalt: Rest der Fläche wäre unsichtbar, finge aber Klicks ab und schöbe die Leiste aus der Mitte.
+        const size = [Math.min(1280, m.width + 20), m.compact ? 50 : 68];
         if (size.join() !== last) { last = size.join(); fit(w, size[0], size[1]); }
         if (!w.readyForShare) {
           w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0${remoteOverlay ? " rdp" : ""}`);
@@ -944,7 +949,7 @@ ipcMain.handle("tc", async (e, msg) => {
     case "share-choose": {
       const mine = shareMenu, item = sameFrame(mine?.frame, e.senderFrame) && mine.list?.screens.concat(mine.list.windows).find(x => x.id === msg.id);
       if (!item) return;
-      const audio = await e.senderFrame.executeJavaScript("window.__tcSound?.takePreference(true) === true").catch(() => false);
+      const audio = await e.senderFrame.executeJavaScript("window.__tcSound?.takePreference(true) === true").catch(() => false) || msg.audio === true;
       Object.assign(mine, { pick: { ...item, controls: msg.controls !== false, audio }, until: Date.now() + 10000 });
       return;
     }
