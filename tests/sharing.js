@@ -56,7 +56,8 @@ const kwin = (...args) => child.execFileSync("qdbus-qt6", ["org.kde.KWin", "/Scr
 kwin("org.kde.kwin.Scripting.loadScript", home + "/probe.js", "share-test");
 kwin("org.kde.kwin.Scripting.start");
 const log = () => fs.readFileSync(home + "/kw.log", "utf8");
-let sample, sampleId, requests = 0;
+let sample, sampleId, requests = 0, broken = "", hold = 0;
+const selected = [];
 // Only replace the portal's source list and source lookup. Use Electron's
 // real display media request handler, picker, popup, preload and loopback.
 const exec = child.execFile;
@@ -64,9 +65,19 @@ child.execFile = function (cmd, args, opts, cb) {
   if (cmd !== "busctl" || args[4] !== "org.freedesktop.impl.portal.desktop.teamsapp") return exec.apply(this, arguments);
   const svc = { Active: true, Sources: JSON.stringify({ screens: [{ id: "s", name: "Virtual-0" }],
     windows: [{ id: sampleId, title: "Shared" }] }) };
+  if (args[7] === "Select") selected.push(args[9]);
+  if (args[7] === broken) return setImmediate(() => cb(Error("mock")));
   setImmediate(() => cb(null, JSON.stringify({ data: [svc[args[7]]] })));
 };
-desktopCapturer.getSources = async () => [sample.webContents.mainFrame];
+desktopCapturer.getSources = async () => {
+  // The system picker must never inherit an earlier choice.
+  if (broken) assert.equal(selected.at(-1), "", broken);
+  if (hold) {
+    await sleep(hold);
+    assert.equal(selected.at(-1), sampleId, "selection cleared by the previous share");
+  }
+  return [sample.webContents.mainFrame];
+};
 app.whenReady().then(() => {
   protocol.handle("https", () => new Response("<!doctype html><title>Call</title>", { headers: { "Content-Type": "text/html" } }));
   const ses = session.defaultSession, set = ses.setDisplayMediaRequestHandler.bind(ses);
@@ -189,6 +200,40 @@ app.whenReady().then(async () => {
   };
   await stop();
   panel.destroy();
+  // Teams fills its popup late: keep waiting instead of flashing the local bar.
+  await call('window.open("about:blank?frame=false&alwaysOnTop=true","");true');
+  const late = await until(() => find(w => w.webContents.getURL().startsWith("about:blank?")), "late popup");
+  const localBar = () => find(w => w.webContents.getURL().endsWith("/sharebar.html"));
+  await start();
+  await sleep(1900);
+  assert(!localBar() && !late.isVisible(), "local toolbar flashed before the original");
+  await run(late)('document.body.style="margin:0";document.body.innerHTML=' + JSON.stringify(html) + ";true");
+  await until(() => late.isVisible(), "late original toolbar");
+  assert(!localBar());
+  await stop();
+  // An empty popup must not leave the user without a stop button.
+  await run(late)('document.body.innerHTML="";true');
+  await start();
+  await until(() => localBar()?.isVisible(), "fallback next to an empty popup");
+  await stop();
+  late.destroy();
+  // If our own picker fails, the request goes on to the system picker.
+  for (broken of ["Active", "Sources", "Select"]) {
+    await call("window.pending=navigator.mediaDevices.getDisplayMedia({video:true,audio:false});true");
+    if (broken === "Select") await pick(".grid:last-child .item");
+    await call("pending.then(s=>{window.share=s;window.copy=s.clone();window.video=s.getVideoTracks()[0]})");
+    assert(!find(w => w.webContents.getURL().endsWith("/sharepicker.html")), broken);
+    await stop();
+  }
+  broken = "";
+  // The delayed clean-up of one share must not clear the selection of the next.
+  await start();
+  await stop();
+  hold = 3100;
+  await start();
+  hold = 0;
+  await stop();
+  requests = 2;
   await start();
   const local = await until(() => find(w => w.isVisible() && w.webContents.getURL().endsWith("/sharebar.html")), "local toolbar");
   await until(() => run(local)('!!document.querySelector("#sound:enabled[aria-pressed]")'), "first presenter state");
@@ -201,6 +246,6 @@ app.whenReady().then(async () => {
   await stop();
   await call("ctx.close()");
   tone.kill();
-  console.log("OK – KWin window border, click-through, stacking, popup and local toolbar, loopback and reset");
+  console.log("OK – KWin window border, click-through, stacking, popup and local toolbar, picker fallback, loopback and reset");
   app.quit();
 }).catch(e => { console.error(e); app.exit(1); });

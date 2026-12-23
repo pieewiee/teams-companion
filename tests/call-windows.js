@@ -37,6 +37,7 @@ async function until(check, label) {
 const fixture = `<!doctype html><title>Chat</title><body style="padding-top:55px">
 <div data-track-thread-id="19:mock@thread.v2"></div>
 <div role="treeitem" data-item-type="chat" aria-selected="true" data-fui-tree-item-value="19:mock@thread.v2">Test</div>
+<button data-tid="chat-info-pane-button" aria-label="Close chat details">Details</button>
 <button id="dial" data-tid="default-chat-call-audio-button" onclick="begin('audio')">Audio</button>
 <button id="video" data-tid="chat-call-video-button" onclick="begin('video')">Video</button>
 <button id="join" data-tid="chat-join-button" onclick="preview()"><span>Join</span></button>
@@ -222,6 +223,26 @@ app.whenReady().then(async () => {
   assert.equal(await run(main, "calendar"), 0, "Teams verarbeitet den Kalenderklick nicht doppelt");
   const protocolLink = link.replace("https:", "msteams:");
   await opens(link, () => app.emit("second-instance", {}, ["teams", protocolLink]));
+  await opens(link, () => app.emit("second-instance", {}, ["teams", link]));
+  // Das Outlook-Add-in hängt an jeden Klick neue Kennungen: trotzdem nur ein Fenster.
+  const addin = n => protocolLink + "?context=%7B%7D&anon=true&deeplinkId=" + n + "&correlationId=c" + n;
+  await opens(addin(1).replace("msteams:", "https:"), () => {
+    for (const n of [1, 2]) app.emit("second-instance", {}, ["teams", addin(n)]);
+  });
+  const hash = n => base + "/_#/l/meetup-join/123/0?deeplinkId=" + n + "&p=x";
+  await opens(hash(1), () => { for (const n of [1, 2]) app.emit("second-instance", {}, ["teams", hash(n)]); });
+  // Zwei Angerufene sind zwei Gespräche.
+  const dialed = ["a", "b"].map(n => base + "/l/call/0/0?users=" + n + "%40example.invalid");
+  for (const url of dialed) app.emit("second-instance", {}, ["teams", url]);
+  for (const url of dialed) {
+    let w;
+    await until(() => (w = wins().find(x => x.webContents.getURL() === url)) && ready(w), "Anruf " + url);
+    w.close();
+    await until(() => w.isDestroyed(), "Anruffenster schließen");
+  }
+  app.emit("second-instance", {}, ["teams", "https://example.org/l/chat/0/0"]);
+  await sleep(120);
+  assert.equal(main.webContents.getURL(), "https://teams.cloud.microsoft/", "Fremde Adresse ignorieren");
   assert(!standby.isDestroyed());
   console.log("OK – long and short links, calls, navigation, calendar and msteams:");
 
@@ -274,15 +295,41 @@ app.whenReady().then(async () => {
   await run(toast, accept + ".click()");
   await until(() => run(main, 'document.title.startsWith("Anruf")'), "Eingehender Anruf");
   if (visible) await until(() => main.isVisible() && incomingChat.isVisible(), "Gespräch und Chat sichtbar");
+  await until(() => run(incomingChat, '!!document.querySelector("[data-tc-popout-btn]")'), "Pop-out im Begleitchat");
   app.emit("second-instance", {}, ["teams", externalChat.replace("https:", "msteams:")]);
   await until(() => incomingChat.webContents.getURL() === externalChat, "Chat beim eingehenden Anruf");
+  await until(() => run(incomingChat, '!!document.querySelector("[data-tc-popout-btn]")'), "Pop-out nach Chatwechsel");
   assert.deepEqual(await run(main, "started"), ["join", "incoming"]);
   assert.equal(await run(main, "draft.value"), "Entwurf");
   assert.equal(wins().length, 3, "Gespräch, Chat und Karte");
+  await run(incomingChat, 'draft.value = "Neben dem Anruf"; document.querySelector("[data-tc-popout-btn]").click()');
+  let detached;
+  await until(() => (detached = wins().find(w => w !== incomingChat &&
+    w.webContents.getURL().endsWith("/l/chat/19:mock@thread.v2/conversations"))) && ready(detached), "Chat neben Anruf ausklappen");
+  if (visible) assert(detached.isVisible());
+  assert.equal(await run(main, 'document.title.startsWith("Anruf")'), true);
+  assert.equal(await run(incomingChat, "draft.value"), "Neben dem Anruf");
+  detached.close();
+  await until(() => detached.isDestroyed(), "Nur den ausgeklappten Chat schließen");
   calendarOnly = true;
   await run(main, "document.getElementById('hangup-main-btn').click()");
   await until(() => run(main, "document.title === 'Chat'"), "Auflegen");
   console.log("OK – accept once via notification, keep live session untouched");
+
+  // Ohne fertiges Begleitfenster bleibt das Gespräch im Hauptfenster: Ein Link darf es nicht ersetzen.
+  const extra = await reserve([incomingChat, toast]);
+  await run(main, "begin('protected')");
+  await until(() => run(main, 'document.title.startsWith("Anruf")'), "Gespräch im Hauptfenster");
+  await sleep(250);
+  extra.destroy();
+  await sleep(120);
+  app.emit("second-instance", {}, ["teams", externalChat]);
+  await sleep(300);
+  assert.equal(main.webContents.getURL(), "https://teams.cloud.microsoft/", "Link ersetzt das Gespräch");
+  assert.equal(await run(main, "draft.value"), "Entwurf");
+  await run(main, "document.getElementById('hangup-main-btn').click(); started.pop()");
+  await until(() => run(main, "document.title === 'Chat'"), "Geschütztes Gespräch beendet");
+  console.log("OK – external links accept https, open one window per meeting and never replace a call");
 
   const calendar = await reserve([incomingChat, toast]);
   assert.equal(await run(calendar, "!!document.querySelector('[role=treeitem]')"), false);

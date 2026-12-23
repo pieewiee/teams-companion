@@ -131,7 +131,8 @@ def belongs_to(pid, owner):
 
 class Service:
     def __init__(self, loop):
-        self.loop, self.pending, self.sessions, self.frontend, self.last = loop, None, {}, "", {"screens": [], "windows": [], "all": []}
+        self.loop, self.pending, self.sessions, self.last = loop, None, {}, {"screens": [], "windows": [], "all": []}
+        self.callers, self.started = set(), time.monotonic()   # wer die ScreenCast-Schnittstelle schon benutzt hat
         self.chosen = {}                  # Sitzung → (Varianten, App-Kennung, Optionen) aus der Auswahl der Teams-App
         self.sources_inv, self.seq, self.pool = [], itertools.count(1), ThreadPoolExecutor(8)
         self.info = Gio.DBusNodeInfo.new_for_xml(XML)
@@ -147,7 +148,7 @@ class Service:
 
     # ------------------------------------------------------------ Portal → KDE durchreichen
     def sc_prop(self, conn, sender, path, iface, prop):
-        self.frontend = sender
+        self.callers.add(sender)
         try:
             v = conn.call_sync(KDE, OBJ, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (SC, prop)),
                                None, 0, 3000, None).unpack()[0]
@@ -175,7 +176,7 @@ class Service:
             return False
 
     def sc_call(self, conn, sender, path, iface, method, params, inv):
-        self.frontend = sender
+        self.callers.add(sender)
         handle, session = params[0], params[1]
         if method == "CreateSession":
             self.add_session(session)
@@ -264,7 +265,12 @@ class Service:
                                        GLib.Variant("(s)", ("org.freedesktop.portal.Desktop",)), None, 0, 2000, None).unpack()[0]
             except GLib.Error:
                 owner = None
-            inv.return_value(GLib.Variant("(b)", (bool(owner) and owner == self.frontend,)))
+            active = bool(owner) and owner in self.callers
+            if owner and not active and time.monotonic() - self.started < 2:
+                # Gerade erst gestartet: Das Portal meldet sich kurz nach uns.
+                GLib.timeout_add(50, lambda: (self.own_call(conn, sender, path, iface, method, params, inv), False)[1])
+                return
+            inv.return_value(GLib.Variant("(b)", (active,)))
         elif method == "Sources":
             self.sources_inv.append(inv)
             if len(self.sources_inv) == 1: self.run_kwin()

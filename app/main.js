@@ -8,6 +8,8 @@ const fs = require("fs"), path = require("path");
 
 const { titleText, localTitle, linkFormats, publicTitle } = require("./link-title");
 const { workbookUrl, excelRequest } = require("./excel");
+const { chatControl } = require("./chat-control");
+const { chatService } = require("./chat-service");
 const { teamsWebLink, teamsCallLink } = require("../extension/call-links");
 const browserTitle = url => localTitle(url, app.getPath("home"), app.getPath("appData"));
 
@@ -44,11 +46,13 @@ let spare = null, spareReady = false, currentChat = "";
 let chatDuringCall = null, mainPreview = false, mainCallUi = false;
 const inCall = new Set();     // webContents.id der Fenster im Gespräch
 
-// ---------------------------------------------------------------- msteams:-Links
+// ---------------------------------------------------------------- Teams-Links von außen (msteams: oder https:)
 function linkFrom(argv) {
-  const a = argv.find((x) => /^msteams:/i.test(x));
-  return teamsWebLink(a)?.href || null;
+  return argv.map(teamsWebLink).find(Boolean)?.href || null;
 }
+// Outlook hängt an jeden Beitrittslink neue Kennungen. Sie unterscheiden keine Besprechung.
+// Nur zum Vergleichen: Teams setzt die Parameter auch hinter "#", darum als Text.
+const callKey = (url) => url.replace(/[?&](?:deeplinkId|correlationId|launchAgent|fqdn)=[^&#]*/g, "").replace(/\?/g, "&");
 
 // ---------------------------------------------------------------- Anmeldung: PRT-Cookie vom Identity-Broker
 // (himmelblau bzw. microsoft-identity-broker). Ohne Broker bleibt es bei der normalen Anmeldung.
@@ -172,10 +176,16 @@ const shareSvc = (method, arg) => new Promise((res, rej) => execFile("busctl", [
   "org.freedesktop.impl.portal.desktop.teamsapp", "/net/local/TeamsShare", "net.local.TeamsShare", method]
   .concat(arg === undefined ? [] : ["s", arg]), { timeout: 10000, maxBuffer: 64 << 20 },
   (err, out) => { try { if (err) throw err; res(out.trim() ? JSON.parse(out).data[0] : null); } catch (e) { rej(e); } }));   // ohne Rückgabe: leer
-let pickWin = null, pickData = null, pickDone = null;
+let pickWin = null, pickData = null, pickDone = null, selectTimer = null;
 async function pickSource(wc, audioRequested, includeSound) {     // → gewählter Eintrag, null (abgebrochen) oder undefined (eigene Auswahl nicht verfügbar)
-  if (!await shareSvc("Active").catch(() => false)) return undefined;
-  const list = JSON.parse(await shareSvc("Sources"));
+  let list;
+  try {
+    if (!await shareSvc("Active")) throw new Error("Dienst hängt nicht im Portal");
+    list = JSON.parse(await shareSvc("Sources"));
+  } catch (e) {
+    log("Freigabe: eigene Auswahl nicht verfügbar, Plasma fragt:", String(e && e.message || e).slice(0, 200));
+    return undefined;
+  }
   pickData = Object.assign({ type: "sources", audioRequested, includeSound, theme: await themeOf(wc) }, list);
   if (pickWin && !pickWin.isDestroyed()) pickWin.destroy();
   const w = pickWin = new BrowserWindow({ parent: BrowserWindow.fromWebContents(wc), modal: !TEST, width: 720, height: 580, show: false,
@@ -417,7 +427,7 @@ async function shareStart(frame, forced, size, cropped = false, rebuild = false)
   shareEnd(rebuild); shareFrame = frame;
   if (rebuild) presenterState = state;
   if (frame) privacy(true);
-  const current = shareWins;
+  const current = shareWins, opener = frame && webContents.fromFrame(frame);
   // Einzelfenster enthalten keine fremden Oberflächen. Auf dem RDP-Bildschirm erst
   // nach Bestätigung des zugeschnittenen Streams die lokale Leiste freigeben.
   remoteOverlay = !!frame && !!sharePick && (sharePick.name === "Virtual-Remote Monitor" ? cropped :
@@ -439,10 +449,13 @@ async function shareStart(frame, forced, size, cropped = false, rebuild = false)
   for (const side of ["top", "bottom", "left", "right"])
     mk(`Teams-Freigaberahmen ${out} ${side} ${size}${mode}`, { width: 5, height: 5, hasShadow: false, backgroundColor: "#ff0000" })
       .loadURL("data:text/html,<body style='margin:0;background:red'>");
-  // Erst Teams selbst öffnen lassen. Bei einem verspäteten Original die Ersatzleiste schließen.
+  // Erst Teams selbst öffnen lassen. Lädt das Original schon, bis zu 4,5 s darauf warten, damit keine
+  // zweite Leiste aufblitzt. Kommt es noch später, die Ersatzleiste schließen.
+  const deadline = Date.now() + 4500;
   const fallback = async () => {
     if (shareWins !== current || !current.length || (presenterBar && !presenterBar.isDestroyed())) return;
     if (teamsBar?.readyForShare) return;
+    if (teamsBar && teamsBar.opener === opener && Date.now() < deadline) return void setTimeout(fallback, 200);
     const bar = presenterBar = mk(`Teams-Freigabeleiste ${out} - ${size}${mode}`, { width: 800, height: 64, transparent: true, resizable: false,
       webPreferences: { preload: path.join(__dirname, "toast-preload.js") } });
     log("Freigabeleiste: lokale Steuerung");
@@ -464,6 +477,22 @@ function show(w) {
   w.focus();
 }
 function chatWindow() { return chatDuringCall?.win || mainWin; }
+// Gespräch, Vorschau oder Freigabe: Dieses Fenster darf kein Link von außen ersetzen.
+function busy(w) {
+  const wc = w.webContents;
+  return inCall.has(wc.id) || (w === mainWin && mainPreview) || !!info.get(wc.id)?.preview ||
+    (!!shareFrame && !shareFrame.isDestroyed() && webContents.fromFrame(shareFrame) === wc);
+}
+function chatWindows() {
+  // Only actual chat windows. Never expose a hidden spare, call, sign-in
+  // popup, presenter toolbar or notification to the local integration.
+  return BrowserWindow.getAllWindows().filter(w => {
+    if (w.isDestroyed() || w === spare || inCall.has(w.webContents.id)) return false;
+    if (w === mainWin) return !mainPreview;
+    const p = info.get(w.webContents.id);
+    return p && !p.dedicated && !p.preview;
+  });
+}
 function toggle() { const w = chatWindow(); if (w.isVisible() && w.isFocused()) w.hide(); else show(w); }
 function unread() { const m = /^\((\d+)\)/.exec(mainWin.getTitle()); return m ? +m[1] : 0; }
 
@@ -545,7 +574,7 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
     if (/^about:blank\?/.test(d.url)) {            // Teams' Freigabeleiste
       attachGrip(w, () => `Teams-Freigabeleiste ${shareKey()} - 0x0${remoteOverlay ? " rdp" : ""}`);
       w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0`);
-      teamsBar = w;
+      teamsBar = w; w.opener = wc;
       // 68 px plus 8 px oberer Abstand bleiben innerhalb des geschützten RDP-Streifens.
       // Für die aufgeklappte Leiste genug Platz lassen, damit Beschriftungen nicht umbrechen.
       let last = "", busy = false;
@@ -640,6 +669,7 @@ function createWindow(opts, url) {
   const id = w.webContents.id;
   w.on("closed", () => {
     info.delete(id); inCall.delete(id);
+    syncCallMic();
     if (shareFrame && shareFrame.isDestroyed()) shareEnd();
     if (!quitting) refill();
   });
@@ -695,6 +725,20 @@ function separateMainChat() {
     } else refill();
   }
 }
+// A recording stream alone might be a voice message, a device test or a
+// pre-join preview. Only one confirmed call window may follow the mic arm.
+let micTarget = null;
+function syncCallMic() {
+  if (!devices || quitting) return;
+  const [id] = inCall;
+  const hasUi = id === mainWin?.webContents?.id ? mainCallUi : info.get(id)?.hasCallUi;
+  const next = inCall.size === 1 && hasUi ? webContents.fromId(id) : null;
+  if (next === micTarget) return;
+  micTarget = next;
+  devices.followMic(next ? muted => {
+    if (!next.isDestroyed()) next.send("tc", { type: "mic-arm", muted });
+  } : null);
+}
 function callState(wc, active, fromUi) {
   const p = info.get(wc.id);
   if (wc === mainWin.webContents) {
@@ -720,6 +764,7 @@ function callState(wc, active, fromUi) {
     }
     refill();
   }
+  syncCallMic();
   if (wc === mainWin.webContents) separateMainChat();
   log(`Fenster ${wc.id}: Gespräch ${active ? "begonnen" : "beendet"} (${fromUi ? "Teams" : "Audio"})`);
 }
@@ -737,28 +782,30 @@ function popout(p) {          // Chat oder Besprechung im eigenen Fenster
   const call = !p.url && ["audio", "video", "join"].includes(p.call) ? p.call : null;
   const size = p.url || call ? [1280, 860] : [560, 820];
   const dedicated = !!(call || p.url);
-  const entry = { call, chat, dedicated, url, opened: Date.now() };
+  const entry = { call, chat, dedicated, key: callKey(url), opened: Date.now() };
   if (dedicated) {
     // Ein Doppelklick oder eine zweite Weiterleitung darf keinen zweiten Anruf auslösen.
     for (const [id, other] of info) {
-      if (!other.dedicated || other.url !== url || other.endTimer) continue;
+      if (!other.dedicated || other.key !== entry.key || other.endTimer) continue;
       if (!other.call && !other.preview && !inCall.has(id) && Date.now() - other.opened > 5000) continue;
       const existing = webContents.fromId(id);
       if (existing) { show(BrowserWindow.fromWebContents(existing)); return; }
     }
   }
+  let w;
   if (chat && !p.url && spare && !spare.isDestroyed() && spareReady) {
-    const w = spare;
+    w = spare;
     spare = null; spareReady = false;
     info.set(w.webContents.id, { ...entry, size });
     if (call) reveal(w);
     w.webContents.send("tc", { type: "open-chat", chat, call });     // content.js meldet "popout-shown"
     setTimeout(() => reveal(w), 1500);                               // spätestens dann zeigen
   } else {
-    const w = createWindow({ width: size[0], height: size[1] }, url);  // ohne Reserve: gleich mit der Ziel-Adresse laden
+    w = createWindow({ width: size[0], height: size[1] }, url);  // ohne Reserve: gleich mit der Ziel-Adresse laden
     info.set(w.webContents.id, entry);
   }
   if (!dedicated) refill();
+  return w;
 }
 
 // ---------------------------------------------------------------- Nachrichten aus den Teams-Seiten (content.js)
@@ -855,7 +902,8 @@ ipcMain.handle("tc", async (e, msg) => {
     case "notif-share":
       if (msg.on) {
         shareStart(e.senderFrame, "", `${msg.width | 0}x${msg.height | 0}`, msg.cropped === true);
-        setTimeout(() => { if (!changing) shareSvc("Select", "").catch(() => {}); }, 3000);     // Auswahl im Dienst nicht länger gelten lassen
+        clearTimeout(selectTimer);
+        selectTimer = setTimeout(() => { if (!changing) shareSvc("Select", "").catch(() => {}); }, 3000);     // Auswahl im Dienst nicht länger gelten lassen
       }
       else if (sameFrame(shareFrame, e.senderFrame)) { shareEnd(); refill(); log("Freigabe beendet"); }
       return;
@@ -892,7 +940,7 @@ else app.whenReady().then(() => {
   PRELOAD = path.join(app.getPath("userData"), "preload.js");
   fs.writeFileSync(PRELOAD, fs.readFileSync(path.join(__dirname, "preload.js"), "utf8")
     .replace("__HOOK__", () => JSON.stringify(SOUND_JS + read("hook.js")))
-    .replace("__CONTENT__", () => read("call-links.js") + "\n" + read("content.js")));
+    .replace("__CONTENT__", () => ["call-links.js", "chat-dom.js", "content.js"].map(read).join("\n")));
 
   const ses = session.defaultSession;
   const ALLOWED = new Set(["media", "notifications", "fullscreen", "display-capture", "clipboard-read",
@@ -916,14 +964,23 @@ else app.whenReady().then(() => {
       const job = changing && sameFrame(changing.frame, req.frame) ? changing : null;
       const includeSound = !job && req.audioRequested && await req.frame.executeJavaScript(
         "window.__tcSound?.takePreference() === true").catch(() => false);
-      const pick = await pickSource(webContents.fromFrame(req.frame), !job && req.audioRequested, includeSound);
+      let pick = await pickSource(webContents.fromFrame(req.frame), !job && req.audioRequested, includeSound);
       if (pick === null || (job && job !== changing)) return cb({});                                  // in der eigenen Auswahl abgebrochen
       if (pick === undefined && TEST) return cb({ video: req.frame });   // Prüfung: die eigene Seite als Quelle
+      if (pick) {
+        clearTimeout(selectTimer);                                       // Aufräumen der vorigen Freigabe nicht auf diese Auswahl anwenden
+        await shareSvc("Select", pick.id).catch((e) => {                 // gilt im Dienst 20 s: für Vorschau- und Aufnahme-Sitzung
+          log("Freigabe: Auswahl nicht übernommen, Plasma fragt:", String(e && e.message || e).slice(0, 200));
+          pick = undefined;
+        });
+      }
       if (job) job.pick = pick || null;
       else sharePick = pick || null;
-      if (pick) await shareSvc("Select", pick.id);                       // gilt im Dienst 20 s: für Vorschau- und Aufnahme-Sitzung
-      else preNodes = new Set(castNodes(await pwDump()).map((o) => o.id));   // Plasma-Dialog: Ziel später aus den Streams lesen
-      const src = await desktopCapturer.getSources({ types: ["screen", "window"] });
+      if (!pick) {
+        await shareSvc("Select", "").catch(() => {});                    // sonst gilt eine frühere Auswahl noch und wird ohne Rückfrage geteilt
+        preNodes = new Set(castNodes(await pwDump()).map((o) => o.id));  // Plasma-Dialog: Ziel später aus den Streams lesen
+      }
+      const src = await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 0, height: 0 } });   // ohne Bild: spart rund 1 s
       if (!src[0]) throw new Error("keine Quelle");
       const geometry = pick?.controls && pick.name === "Virtual-Remote Monitor" ? { w: pick.w, h: pick.h } : null;
       await req.frame.executeJavaScript("window.__tcRemoteGeometry = " + JSON.stringify(geometry)).catch(() => {});
@@ -970,6 +1027,7 @@ else app.whenReady().then(() => {
   mainWin.webContents.on("did-navigate", () => {
     if (!inCall.delete(mainWin.webContents.id) && !mainPreview && !mainCallUi) return;
     mainPreview = mainCallUi = false;
+    syncCallMic();
     separateMainChat();
     refill();
   });
@@ -980,15 +1038,16 @@ else app.whenReady().then(() => {
     if (tray) tray.setToolTip(n ? `Microsoft Teams – ${n} unread` : "Microsoft Teams");
   });
 
+  let bridge;
   if (!TEST) tray = new Tray(ICON);
   if (tray) tray.setToolTip("Microsoft Teams");
   function trayMenu() {
-    if (!tray || tray.isDestroyed()) return;
+    if (!tray || tray.isDestroyed() || !bridge) return;
     tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Open Teams", click: () => show(chatWindow()) },
     { label: "Hide", click: () => chatWindow().hide() },
     { type: "separator" },
-    devices.menu("playback"), devices.menu("record"),
+    devices.menu("playback"), devices.menu("record"), devices.rotateMenu(), bridge.menu(),
     { label: "Seitentitel beim Einfügen online abrufen", type: "checkbox", checked: webTitles,
       click(item) {
         try {
@@ -1004,10 +1063,18 @@ else app.whenReady().then(() => {
   }
   if (tray) {
     devices = audioPreferences(path.join(app.getPath("userData"), "audio-devices.json"), trayMenu);
+    bridge = chatService(path.join(app.getPath("userData"), "chat-access"), chatControl({
+      windows: chatWindows, trusted: teamsOrigin,
+      openChat: chat => inCall.size || mainPreview || shareFrame ? null : popout({ chat }),
+      showChat(w) {
+        if (w === chatDuringCall?.win) chatDuringCall.used = true;
+        show(w);
+      }
+    }), trayMenu);
     trayMenu();
     tray.on("click", toggle);
   }
-  app.on("before-quit", () => { devices?.close(); stopAppAudio(); privacy(false); });
+  app.on("before-quit", () => { bridge?.close(); devices?.close(); stopAppAudio(); privacy(false); });
 
   // Meta+Shift+T: anzeigen/verstecken. Meta+Shift+M: Mikrofon stumm/an – Strg+Umschalt+M geht direkt an das
   // Gesprächsfenster, ohne es nach vorn zu holen.
@@ -1030,11 +1097,18 @@ else app.whenReady().then(() => {
     if (st) return shareStart(null, st.slice(13), "0x0").then(() => setTimeout(() => { if (!shareFrame) shareEnd(); }, 8000));
     const u = linkFrom(argv);
     if (teamsCallLink(u)) return popout({ url: u });
-    if (u) {
+    const w = chatWindow();
+    if (u && busy(w)) {
+      // ponytail: ohne fertiges Begleitfenster nur ein Hinweis. Eine neue Teams-Sitzung könnte
+      // das Mikrofon stören. Bei Bedarf den Link merken und nach dem Gespräch öffnen.
+      log("Link nicht geöffnet: Gespräch läuft in diesem Fenster");
+      if (Notification.isSupported())
+        new Notification({ title: "Link nicht geöffnet", body: "In diesem Teams-Fenster läuft ein Gespräch. Öffne den Link danach noch einmal.", icon: ICON }).show();
+    } else if (u) {
       if (chatDuringCall) chatDuringCall.used = true;
-      chatWindow().loadURL(u);
+      w.loadURL(u);
     }
-    show(chatWindow());
+    show(w);
   });
 });
 app.on("before-quit", () => { quitting = true; });

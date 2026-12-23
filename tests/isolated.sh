@@ -3,6 +3,9 @@
 set -eu
 cd "$(dirname "$0")"
 export E="${E:-$HOME/.local/share/teams-app/electron/electron}"
+if [[ -x "$HOME/.local/share/teams-app/chat-venv/bin/python" ]]; then
+  export TEAMS_CHAT_VENV="${TEAMS_CHAT_VENV:-$HOME/.local/share/teams-app/chat-venv}"
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export HOME=$tmp XDG_RUNTIME_DIR="$tmp/run" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
@@ -38,6 +41,12 @@ if [ "$(qdbus-qt6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded 
   exit 1
 fi
 echo "OK – KWin loaded the placement script"
+ELECTRON_RUN_AS_NODE=1 timeout 15s "$E" chat-service.js
+timeout 20s python3 -B share-service.py
+if [[ -n "${CKEDITOR_BUILD:-}" ]]; then
+  timeout -k 3s 60s "$E" --ozone-platform=wayland --disable-gpu "$PWD/chat-api.js"
+fi
+timeout 25s "$E" --ozone-platform=wayland --disable-gpu "$PWD/chat-popout.js"
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/message-actions.js"
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/notification-avatars.js"
 timeout 25s "$E" --ozone-platform=wayland --disable-gpu "$PWD/notification-focus.js"
@@ -49,7 +58,8 @@ pipewire-pulse >"$HOME/pulse.log" 2>&1 &
 for i in {1..60}; do pactl info >/dev/null 2>&1 && break; sleep .1; done
 pactl load-module module-null-sink sink_name=Base sink_properties=device.description=Base
 pactl set-default-sink Base
-timeout -k 3s 35s "$E" --ozone-platform=wayland --disable-gpu "$PWD/sharing.js"
+timeout -k 3s 30s "$E" --ozone-platform=wayland --disable-gpu "$PWD/mic-arm.js"
+timeout -k 3s 60s "$E" --ozone-platform=wayland --disable-gpu "$PWD/sharing.js"
 pactl load-module module-remap-source master=Base.monitor source_name=MicA source_properties=device.description=MicA
 pactl set-default-source MicA
 pacat --client-name=teams-app --device=Base --playback --latency-msec=70 </dev/zero &

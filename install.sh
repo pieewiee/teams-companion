@@ -6,11 +6,14 @@ P="$(cd "$(dirname "$0")" && pwd)"
 [ -x ~/.local/share/teams-app/electron/electron ] || { echo "Electron fehlt unter ~/.local/share/teams-app/electron" >&2; exit 1; }
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/256x256/apps
 ln -sf "$P/bin/teams-app" ~/.local/bin/teams-app
-install -m 644 "$P/app/icon.png" ~/.local/share/icons/hicolor/256x256/apps/teams-app.png
+icon="$HOME/.local/share/icons/hicolor/256x256/apps/teams-app.png"
+install -m 644 "$P/app/icon.png" "$icon"
 # Plasma kann beim Autostart einen anderen PATH haben als die Shell.
 desktop=~/.local/share/applications/teams-app.desktop
 while IFS= read -r line; do
   case "$line" in
+    # Papirus löst den Namen teams-app sonst zum eigenen teams.svg auf.
+    "Icon=teams-app") printf 'Icon=%s\n' "$icon" ;;
     "Exec=teams-app "*) printf 'Exec="%s" %s\n' "$HOME/.local/bin/teams-app" "${line#Exec=teams-app }" ;;
     *) printf '%s\n' "$line" ;;
   esac
