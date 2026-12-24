@@ -58,6 +58,17 @@ pipewire-pulse >"$HOME/pulse.log" 2>&1 &
 for i in {1..60}; do pactl info >/dev/null 2>&1 && break; sleep .1; done
 pactl load-module module-null-sink sink_name=Base sink_properties=device.description=Base
 pactl set-default-sink Base
+# The KRdp microphone must not suspend itself between two recordings, although its stream asks for that.
+install -D ../pipewire/teams-companion.conf "$XDG_CONFIG_HOME/pipewire/client.conf.d/teams-companion.conf"
+pw-cat --playback --raw --rate 44100 --channels 2 --format s16 \
+  -P '{ media.class=Audio/Source node.name=krdp_microphone node.suspend-on-idle=true }' - </dev/zero 2>"$HOME/krdp.log" & mic=$!
+mic_state() { pactl list short sources | awk '$2 == "krdp_microphone" { print $NF }'; }
+for i in {1..60}; do test -n "$(mic_state)" && break; sleep .1; done
+timeout 1s parec --device=krdp_microphone >/dev/null || true
+sleep .3
+test "$(mic_state)" = IDLE || { echo "KRdp microphone: $(mic_state)" >&2; exit 1; }
+kill $mic
+echo "OK – KRdp microphone stays awake between recordings"
 timeout -k 3s 30s "$E" --ozone-platform=wayland --disable-gpu "$PWD/mic-arm.js"
 timeout -k 3s 60s "$E" --ozone-platform=wayland --disable-gpu "$PWD/sharing.js"
 

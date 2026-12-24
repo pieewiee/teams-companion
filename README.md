@@ -17,7 +17,7 @@ An unofficial Microsoft Teams desktop client for Fedora and KDE Plasma 6 on Wayl
 
 The client requires KDE Plasma 6, KWin, PipeWire with the PulseAudio interface, `pactl`, `parec`, the KDE desktop portal, Python 3 with PyGObject and GdkPixbuf, KDE configuration tools, and `qdbus-qt6`. It has been tested with Electron 45.6.1 on Linux x86-64.
 
-**Before installing**, back up any custom settings in `~/.config/xdg-desktop-portal/kde-portals.conf`. The installer replaces this file, installs KWin rules, registers Teams links, enables autostart, and removes the legacy Teams Toast integration.
+**Before installing**, back up any custom settings in `~/.config/xdg-desktop-portal/kde-portals.conf`. The installer replaces this file, installs KWin rules and a PipeWire rule for the KRdp microphone, registers Teams links, enables autostart, and removes the legacy Teams Toast integration.
 
 1. Download the [Electron release archive](https://github.com/electron/electron/releases/tag/v45.6.1) for Linux x86-64. Extract the entire archive into `~/.local/share/teams-app/electron/`. The executable should be at `~/.local/share/teams-app/electron/electron`.
 2. Run these commands from the repository root.
@@ -125,6 +125,8 @@ Sharing records exactly the window or display you choose, including minimized wi
 For incoming calls and meeting cards that Teams handles directly, the client leaves the connection in place and shows a preloaded chat window alongside it when available. The chat stays open if you used it during the call. Otherwise it returns to the background. The client avoids loading a fresh Teams session during a call because that can interfere with the microphone. A link from another program never replaces a window with a call, preview, or active share. If no other chat window is ready, a notification asks you to open the link after the call.
 
 Right-click the Teams tray icon to choose **Lautsprecher** (speaker) and **Mikrofon** (microphone). The client remembers the PipeWire device names and moves Teams streams back when those devices reconnect. Choose **Systemstandard** to follow the desktop default again. These choices leave the system defaults and screen-share audio capture alone.
+
+Over KRdp the virtual microphone could wake up silent: others heard nothing and Teams showed no error. The installer adds `~/.config/pipewire/client.conf.d/teams-companion.conf` to prevent this. It takes effect with the next remote desktop connection.
 
 ### Rotate to Mute
 

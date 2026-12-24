@@ -34,6 +34,9 @@ printf '[portal]\nDBusName=org.freedesktop.impl.portal.desktop.teamsapp\nInterfa
   > ~/.config/xdg-desktop-portal/kde-portals.conf
 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null || true
 
+# Mikrofon über KRdp: ohne diese Regel bleibt es nach dem Aufwachen manchmal stumm. Wirkt ab der nächsten RDP-Verbindung.
+install -Dm 644 "$P/pipewire/teams-companion.conf" ~/.config/pipewire/client.conf.d/teams-companion.conf
+
 # Benachrichtigungskarten zeigt die App selbst (app/toast.html); das KWin-Skript hält sie unten rechts,
 # die Fensterregel verhindert, dass sie beim Erscheinen den Fokus nehmen. Der frühere GTK-Dienst entfällt.
 systemctl --user disable --now teams-toast.service 2>/dev/null || true
