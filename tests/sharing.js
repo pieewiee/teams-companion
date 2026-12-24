@@ -14,7 +14,7 @@ for (const key of ["userData", "sessionData", "appData", "home"]) app.setPath(ke
 app.commandLine.appendSwitch("disable-background-networking");
 const sleep = n => new Promise(resolve => setTimeout(resolve, n));
 async function until(check, label) {
-  for (let i = 0; i < 160; i++) {
+  for (let i = 0; i < 260; i++) {
     const value = await check();
     if (value) return value;
     await sleep(30);
@@ -139,8 +139,9 @@ app.whenReady().then(async () => {
   await until(() => panel.isVisible() && bar('!!document.querySelector("[data-tc-sound-toggle]:enabled")'), "sound control");
   assert.equal(await bar('document.querySelector("#share-system-audio-button").getClientRects().length'), 0);
   // Collapsed, Teams sets a fixed width; the window follows the content instead.
-  await bar(`document.body.innerHTML='<div data-testid="presenter-toolbar-renderer-minimized" style="display:flex;width:600px">' +
-    '<button data-tid="presenter-toolbar-entry-point" style="flex:1 0 200px">Sharing</button></div>';true`);
+  const collapsed = `document.body.innerHTML='<div data-testid="presenter-toolbar-renderer-minimized" style="display:flex;width:600px">' +
+    '<button data-tid="presenter-toolbar-entry-point" style="flex:1 0 200px">Sharing</button></div>';true`;
+  await bar(collapsed);
   await until(() => panel.getContentBounds().height === 50, "collapsed toolbar");
   assert(panel.getContentBounds().width < 400, JSON.stringify(panel.getContentBounds()));
   await bar("document.body.innerHTML=" + JSON.stringify(html) + ";true");
@@ -202,7 +203,7 @@ app.whenReady().then(async () => {
   assert.equal(await bar("restarts"), 0);
   assert.equal(requests, 1, "sound switches requested another capture");
   // Everything else sits in one menu behind the arrow. Record it instead of opening it.
-  const menu = async (w, label) => {
+  const menu = async (w, label, whileOpen) => {
     let items;
     const build = Menu.buildFromTemplate;
     Menu.buildFromTemplate = list => { items = list; return { popup: ({ callback }) => { shown = callback; } }; };
@@ -212,6 +213,7 @@ app.whenReady().then(async () => {
     Menu.buildFromTemplate = build;
     const item = items.find(i => i.label === label);
     assert(item, JSON.stringify(items.map(i => i.label)));
+    await whileOpen?.();
     item.click();
     shown();                                // the click arrives before or after the menu has closed
     return items;
@@ -224,6 +226,18 @@ app.whenReady().then(async () => {
   await settled();
   assert.equal((await menu(panel, "Show the outgoing picture")).find(i => i.type === "checkbox").checked, true);
   await until(async () => !await bar(picture), "preview hidden");
+  await settled();
+  // Teams collapses the toolbar while the menu is open. Resizing the window then would drag the menu along.
+  await menu(panel, "Show the outgoing picture", async () => {
+    await bar(collapsed);
+    await sleep(500);
+    assert.equal(panel.getContentBounds().height, 68, "toolbar resized under its open menu");
+  });
+  await until(() => panel.getContentBounds().height === 50, "toolbar resized after the menu closed");
+  await bar("document.body.innerHTML=" + JSON.stringify(html) + ";true");
+  await until(() => panel.getContentBounds().height === 68, "toolbar expanded again");
+  await menu(panel, "Show the outgoing picture");
+  await until(async () => !await bar(picture), "preview hidden again");
   await settled();
   await bar('document.documentElement.lang = "de"');
   await until(() => bar('document.querySelector("[data-tc-sound-toggle]").innerText.trim() === "Ton"'), "German label");

@@ -231,7 +231,7 @@ const sameFrame = (a, b) => !!a && !!b && a.processId === b.processId && a.routi
 // Nur der Hauptprozess autorisiert das Entstummen für diese Freigabe. Der
 // Schlüssel bleibt außerhalb von DOM, postMessage und den Statusmeldungen.
 const soundKeys = new WeakMap();
-let inhibit = null, audioCapture = null, nextAppId = 0, selectedStream = null;
+let inhibit = null, menuOwner = null, audioCapture = null, nextAppId = 0, selectedStream = null;
 let changing = null, previewTimer = null, previewOwner = null, devices;
 const { audioPreferences, applications, capture } = require("./audio");
 function privacy(on) {
@@ -302,9 +302,11 @@ async function toolMenu(frame, owner) {      // der Pfeil neben dem Ton-Schalter
   if (!sources.length) items.push({ label: de ? "Keine andere App spielt Ton ab" : "No other app is playing sound", enabled: false });
   await frame.executeJavaScript("window.__tcPresentation?.hold(true)");
   const resume = () => {
+    menuOwner = null;
     if (!frame.isDestroyed()) frame.executeJavaScript("window.__tcPresentation?.hold(false)").catch(() => {});
   };
   if (frame !== shareFrame || owner.isDestroyed()) return resume();
+  menuOwner = owner;                       // Teams klappt die Leiste derweil ein. Ihr Fenster bleibt stehen, sonst wandert das Menü mit.
   try { Menu.buildFromTemplate(items).popup({ window: owner, callback: resume }); }
   catch { resume(); }
 }
@@ -603,7 +605,7 @@ function guard(wc, child) {   // Links gehen in den Standardbrowser, nur Teams u
         if (!m || w.isDestroyed() || teamsBar !== w || !shareFrame) return;
         // So breit wie der Inhalt: Rest der Fläche wäre unsichtbar, finge aber Klicks ab und schöbe die Leiste aus der Mitte.
         const size = [Math.min(1280, m.width + 20), m.compact ? 50 : 68];
-        if (size.join() !== last) { last = size.join(); fit(w, size[0], size[1]); }
+        if (menuOwner !== w && size.join() !== last) { last = size.join(); fit(w, size[0], size[1]); }
         if (!w.readyForShare) {
           w.setTitle(`Teams-Freigabeleiste ${shareKey()} - 0x0${remoteOverlay ? " rdp" : ""}`);
           w.readyForShare = true;
