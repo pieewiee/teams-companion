@@ -56,18 +56,19 @@ const kwin = (...args) => child.execFileSync("qdbus-qt6", ["org.kde.KWin", "/Scr
 kwin("org.kde.kwin.Scripting.loadScript", home + "/probe.js", "share-test");
 kwin("org.kde.kwin.Scripting.start");
 const log = () => fs.readFileSync(home + "/kw.log", "utf8");
-let sample, sampleId, requests = 0, broken = "", hold = 0;
+let sample, sampleId, plasma, slow = 0, requests = 0, broken = "", hold = 0;
 const selected = [];
 // Only replace the portal's source list and source lookup. Use Electron's
 // real display media request handler, picker, popup, preload and loopback.
 const exec = child.execFile;
 child.execFile = function (cmd, args, opts, cb) {
+  if (cmd === "pw-dump" && plasma) return setImmediate(() => opts(null, JSON.stringify(plasma)));   // (cmd, options, callback)
   if (cmd !== "busctl" || args[4] !== "org.freedesktop.impl.portal.desktop.teamsapp") return exec.apply(this, arguments);
   const svc = { Active: true, Sources: JSON.stringify({ screens: [{ id: "s", name: "Virtual-0" }],
     windows: [{ id: sampleId, title: "Shared" }] }) };
   if (args[7] === "Select") selected.push(args[9]);
   if (args[7] === broken) return setImmediate(() => cb(Error("mock")));
-  setImmediate(() => cb(null, JSON.stringify({ data: [svc[args[7]]] })));
+  setTimeout(() => cb(null, JSON.stringify({ data: [svc[args[7]]] })), args[7] === "Sources" ? slow : 0);
 };
 // promisify(execFile) in audio.js relies on this and only ever calls pactl.
 const { custom } = require("node:util").promisify;
@@ -191,7 +192,8 @@ app.whenReady().then(async () => {
   sample.restore();
   await stackCheck(sample);
   sample.setFullScreen(true);
-  await until(() => sample.isFullScreen(), "fullscreen");
+  await until(() => sample.isFullScreen() &&
+    find(w => /^Teams-Freigaberahmen \S+ top /.test(w.getTitle()))?.getBounds().width === 1366, "fullscreen");
   await stackCheck(sample);
   async function sound(w, selector, on) {
     await click(w, selector);
@@ -265,7 +267,14 @@ app.whenReady().then(async () => {
     await until(() => !find(w => w.isVisible() && w.getTitle().startsWith("Teams-Freigabe")), "share ended");
     assert(await call('[copy,share].every(s=>s.getAudioTracks()[0].readyState==="ended")'));
   };
+  // The share ends while the list for changing the source is still loading: no picker for nothing.
+  slow = 600;
+  await menu(panel, "Fenster oder Bildschirm wechseln …");
+  await sleep(150);
   await stop();
+  await sleep(1000);
+  assert(!find(w => w.webContents.getURL().endsWith("/sharepicker.html")), "picker without a share");
+  slow = 0;
   panel.destroy();
   // Teams fills its popup late: keep waiting instead of flashing the local bar.
   await call('window.open("about:blank?frame=false&alwaysOnTop=true","");true');
@@ -383,6 +392,26 @@ app.whenReady().then(async () => {
     assert(!find(w => w.webContents.getURL().endsWith("/sharepicker.html")), broken);
     await stop();
   }
+  // The system picker does not say what was shared. The toolbar follows once the stream shows it.
+  broken = "Active";
+  plasma = [];
+  await call('window.open("about:blank?frame=false&alwaysOnTop=true","");true');
+  const own = await until(() => find(w => w.webContents.getURL().startsWith("about:blank?")), "popup for the system picker");
+  await fill(own);
+  await call("navigator.mediaDevices.getDisplayMedia({video:true}).then(s=>{window.share=s;window.copy=s.clone();window.video=s.getVideoTracks()[0]})");
+  await until(() => own.isVisible(), "toolbar while the target is unknown");
+  // Finding the target must not end a drag. The new target applies once the grip is released.
+  await run(own)('document.title = "tc-grip-down"');
+  await until(() => own.getTitle().endsWith(" moving"), "drag while the target is unknown");
+  plasma = [{ id: 1, type: "PipeWire:Interface:Node", info: { props: { "media.name": "kwin-screencast-Virtual-0" } } }];
+  await until(() => find(w => w.getTitle().startsWith("Teams-Freigaberahmen Virtual-0 ")), "target found");
+  assert(own.getTitle().endsWith(" moving"), "drag ended by the detected target");
+  await run(own)('document.title = "tc-grip-up"');
+  await until(() => /^Teams-Freigabeleiste Virtual-0 - [1-9]\d*x\d+$/.test(own.getTitle()), "toolbar on the shared screen");
+  await call("share.getTracks().concat(copy.getTracks()).forEach(t=>t.stop())");
+  await until(() => !own.isVisible(), "share from the system picker ended");
+  plasma = null;
+  own.destroy();
   broken = "";
   // The delayed clean-up of one share must not clear the selection of the next.
   await start();
@@ -404,6 +433,17 @@ app.whenReady().then(async () => {
   await stop();
   await call("ctx.close()");
   tone.kill();
+  // Nothing is left to share once the call has ended.
+  let inCall = false;
+  const print = console.log;
+  console.log = (...args) => { inCall ||= /Gespräch begonnen/.test(args.join(" ")); print(...args); };
+  await call('const leave = document.createElement("button"); leave.id = "hangup-main-btn"; leave.textContent = "Leave"; document.body.append(leave); true');
+  await until(() => inCall, "call");
+  await call('window.ended = ""; navigator.mediaDevices.getDisplayMedia({video:true}).catch(e=>{ended=e.name});true');
+  const open = () => find(w => w.webContents.getURL().endsWith("/sharepicker.html") && w.isVisible());
+  await until(open, "picker during the call");
+  await call("leave.remove(); true");
+  await until(async () => !open() && await call("ended"), "picker closed with the call");
   console.log("OK – KWin window border, click-through, stacking, popup and local toolbar, picker fallback, loopback and reset");
   app.quit();
 }).catch(e => { console.error(e); app.exit(1); });

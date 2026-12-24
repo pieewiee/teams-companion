@@ -73,11 +73,11 @@ Use the ID returned by `list` for `CHAT_ID`. Each revision returns a fresh `draf
 
 The interface supports plain text up to 16,000 UTF-16 code units. It skips channels, attachments and quoted replies. During calls or sharing, open the target chat yourself before drafting. To unregister the integration, run `codex mcp remove teams-companion` and `claude mcp remove --scope user teams-companion` as applicable.
 
-## Excel desktop integration
+## Office desktop integration
 
-With the Microsoft 365 launcher installed at `~/.local/bin/ms365`, choose **Open in desktop app** for a SharePoint Online workbook. Teams Companion sends `ms-excel:` view and edit requests for direct HTTPS `.xlsx` paths on `<tenant>.sharepoint.com` to Excel. View requests use read-only mode. Excel handles sign-in and file access.
+With the Microsoft 365 launcher installed at `~/.local/bin/ms365`, choose **Open in desktop app** for a Word, Excel or PowerPoint file. Teams Companion hands `ms-word:`, `ms-excel:` and `ms-powerpoint:` links to `ms365 open-uri` when they point to an Office file on `https://<tenant>.sharepoint.com`. View requests open read-only in Excel. The launcher declines them for Word and PowerPoint and tells you to use the browser. The Office app handles sign-in and file access. If a page from outside Microsoft is embedded in Teams, Teams Companion asks before it opens the file.
 
-For a direct workbook link, you can also right-click and select **In Microsoft Excel öffnen**. Normal browser links and system file associations stay unchanged. If the launcher is missing, the workbook URL opens in the browser.
+For a direct file link, you can also right-click and select **In Microsoft Word öffnen**, **Excel** or **PowerPoint**. Normal browser links and system file associations stay unchanged. If the launcher is missing, the file URL opens in the browser.
 
 ## Keyboard shortcuts
 
@@ -146,7 +146,7 @@ ELECTRON_RUN_AS_NODE=1 "$E" tests/link-title.js
 python3 -B tests/web-title.py
 ELECTRON_RUN_AS_NODE=1 "$E" tests/presenter-placement.js
 "$E" tests/call-windows.js
-"$E" tests/excel.js
+"$E" tests/office.js
 "$E" tests/share-sound.js
 ./tests/isolated.sh
 ```
