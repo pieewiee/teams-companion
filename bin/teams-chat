@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+python=/usr/bin/python3
+if [[ ${1:-} == mcp ]]; then
+  python="$HOME/.local/share/teams-app/chat-venv/bin/python"
+  [[ -x "$python" ]] || { echo "Run ./install-chat.sh to install the Teams MCP server." >&2; exit 1; }
+fi
+exec "$python" -I -B "$root/app/chat_client.py" "$@"

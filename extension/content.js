@@ -1,13 +1,18 @@
 // Fügt Teams im Browser die Pop-out-Funktionen des Desktop-Clients hinzu.
 (() => {
-  const CHAT_RE = /19:[^|~\s"]+@(?:thread\.v2|thread\.tacv2|thread\.skype|unq\.gbl\.spaces)|48:notes/;
+  const { chatRow, chatId, chatIdOf, selectedRow, openThread } = teamsChatDOM();
   let isPopout = false, isCallWindow = false, pendingCall = false;
+  let canPopout = false;
   let lastChat = null, lastChatAt = 0;
   const diag = (t) => chrome.runtime.sendMessage({ type: "diag", text: t }, () => void chrome.runtime.lastError);
 
   // Ein ausgeklappter Chat darf selbst ein Anruffenster öffnen. Nur im
   // Anruffenster muss der an Teams weitergereichte Klick ungehindert ankommen.
   chrome.runtime.sendMessage({ type: "popout-info" }, (r) => {
+    // The full-size companion chat beside an incoming call is also a spare
+    // (popout: true), but has no assigned thread and needs its own controls.
+    canPopout = !r?.popout || (chrome.runtime.id === "teams-app" && !r.chat && !r.dedicated);
+    addHeaderButton();
     if (!r?.popout) return;
     isPopout = true;
     isCallWindow = r.dedicated ?? !!(r.url || r.call);
@@ -47,15 +52,15 @@
     if (/^(audio ?call|audioanruf)\b/i.test(label)) return "audio";
   }
   function callChat(button) {
-    const row = button.closest('[role="treeitem"]');
+    const row = button.closest(chatRow);
     if (row) return chatIdOf(row);
     // Keine Nummern, Kontaktkarten oder Beiträge mit dem offenen Chat verwechseln.
     if (button.closest('[data-mid],[role="dialog"],[role="listitem"]')) return null;
     const pane = button.closest("[data-track-thread-id]");
-    if (pane) return CHAT_RE.exec(pane.dataset.trackThreadId)?.[0];
-    const selected = chatIdOf(document.querySelector('[role="treeitem"][aria-selected="true"]'));
+    if (pane) return chatId(pane.dataset.trackThreadId);
+    const selected = selectedRow();
     const threads = new Set([...document.querySelectorAll("[data-track-thread-id]")]
-      .filter(x => x.checkVisibility()).map(x => CHAT_RE.exec(x.dataset.trackThreadId)?.[0]).filter(Boolean));
+      .filter(x => !x.closest(chatRow) && x.checkVisibility()).map(x => chatId(x.dataset.trackThreadId)).filter(Boolean));
     if (selected) threads.add(selected);
     return threads.size === 1 ? [...threads][0] : null;
   }
@@ -128,18 +133,22 @@
 
   // --- Reservefenster: Chat ohne Neuladen öffnen (Eintrag in der Liste anklicken); steht er dort nicht,
   // per Direktlink laden – den Anruf-Auftrag holt sich dann die neu geladene Seite.
-  const openThread = () => document.querySelector("[data-track-thread-id]")?.getAttribute("data-track-thread-id") || "";
-  const threadMatches = chat => (CHAT_RE.exec(openThread()) || [])[0] === chat;
+  const threadMatches = chat => openThread() === chat;
   chrome.runtime.onMessage.addListener(async (m) => {
     if (m.type !== "open-chat" || window !== top) return;
-    if (!m.sync) isCallWindow = pendingCall = !!m.call;
-    const alreadyOpen = threadMatches(m.chat);
-    const item = alreadyOpen ? null : [...document.querySelectorAll('[role="treeitem"]')].find((x) => chatIdOf(x) === m.chat);
+    if (!m.sync) {
+      isCallWindow = pendingCall = !!m.call;
+      canPopout = false;
+      addHeaderButton();
+    }
+    const ready = () => (openThread() || (!m.call && selectedRow())) === m.chat;
+    const alreadyOpen = ready();
+    const item = alreadyOpen ? null : [...document.querySelectorAll(chatRow)].find((x) => chatIdOf(x) === m.chat);
     if (item) item.click();
     if (m.sync) return;                    // nur mitlaufen: das Reservefenster zeigt vorab den Chat des Hauptfensters
     let open = false;
     for (let t = 0; !open && t < (item ? 4000 : 50); t += 50) {
-      open = threadMatches(m.chat);
+      open = ready();
       if (!open) await new Promise((r) => setTimeout(r, 50));
     }
     chrome.runtime.sendMessage({ type: "popout-shown" });
@@ -153,19 +162,9 @@
     }
   });
 
-  function chatIdOf(el) {
-    const item = el && el.closest && el.closest('[role="treeitem"]');
-    if (!item) return null;
-    const v = (item.getAttribute("data-fui-tree-item-value") || "") + " " + (item.getAttribute("aria-labelledby") || "");
-    const m = CHAT_RE.exec(v);
-    return m ? m[0] : null;
-  }
-  function selectedChat() {             // offener Chat; Teams markiert ihn je nach Version unterschiedlich
-    const sel = chatIdOf(document.querySelector('[role="treeitem"][aria-selected="true"]'));
-    if (sel) return sel;
-    const pane = CHAT_RE.exec((document.querySelector("[data-track-thread-id]") || {}).getAttribute?.("data-track-thread-id") || "");
-    if (pane) return pane[0];
-    return chatIdOf(document.querySelector('[role="treeitem"][data-item-type="chat"][tabindex="0"]'));
+  function selectedChat() {
+    return selectedRow() || openThread() ||
+      chatIdOf(document.querySelector('[data-item-type="chat"][tabindex="0"]'));
   }
   function popout(chat) {
     if (chat) chrome.runtime.sendMessage({ type: "popout", chat });
@@ -173,8 +172,9 @@
 
   // --- Doppelklick auf einen Chat in der Liste
   document.addEventListener("dblclick", (e) => {
+    if (!canPopout || e.button !== 0 || e.target.closest?.('button,[role="button"],[role="menuitem"],input')) return;
     const chat = chatIdOf(e.target);
-    if (chat && !isPopout) { e.preventDefault(); e.stopPropagation(); popout(chat); }
+    if (chat) { e.preventDefault(); e.stopPropagation(); popout(chat); }
   }, true);
 
   // Teams puts message actions in a separate portal. Its zero-delay React
@@ -248,52 +248,94 @@
     window.addEventListener(type, () => finishExit(), true);
   }
 
-  // --- Merken, für welchen Chat ein Menü geöffnet wird
-  const remember = (e) => {
-    const chat = chatIdOf(e.target);
-    if (chat) { lastChat = chat; lastChatAt = Date.now(); }
-  };
-  document.addEventListener("pointerdown", remember, true);
-  document.addEventListener("contextmenu", remember, true);
-  document.addEventListener("keydown", (e) => { if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) remember(e); }, true);
+  // Fluent renders the menu in a portal outside the row. Remember the target
+  // of the gesture, including keyboard activation and the chat header menu.
+  const testId = id => '[data-tid="' + id + '"],[data-testid="' + id + '"]';
+  const headerMore = testId("chat-header-more-menu-trigger");
+  const popoutLabel = () => /^de\b/i.test(document.documentElement.lang || navigator.language)
+    ? "Chat in neuem Fenster öffnen" : "Pop out chat";
+  function remember(e) {
+    if (!canPopout || e.target.closest?.('[role="menu"]')) return;
+    lastChat = e.target.closest?.(headerMore) ? selectedChat() : chatIdOf(e.target);
+    lastChatAt = Date.now();
+  }
+  for (const event of ["pointerdown", "contextmenu", "click"]) document.addEventListener(event, remember, true);
+  document.addEventListener("keydown", e => {
+    if (["ContextMenu", "Enter", " "].includes(e.key) || (e.shiftKey && e.key === "F10")) remember(e);
+  }, true);
 
-  // --- Eintrag "Pop out chat" ins Drei-Punkte-Menü des Chats
+  const chatMenuActions = ["copy-chat-to-link-menu-item", "chat-header-copy-link-to-chat",
+    "hide-chat-menu-item", "leave-chat-menu-item", "hide-chat-header-item", "mute-chat-header-item",
+    "chat-manage-apps-menu-item"].map(testId).join(",");
+  const nativePopout = ["open-in-pop-out-menu-item", "chat-header-popout-chat", "btn-chat-popout"].map(testId).join(",");
   function addMenuItem(menu) {
-    if (isPopout || menu.querySelector("[data-tc-popout]")) return;
+    const old = menu.querySelector("[data-tc-popout]");
+    if (!canPopout || menu.querySelector(nativePopout)) { old?.remove(); return; }
     if (!lastChat || Date.now() - lastChatAt > 4000) return;
-    const items = menu.querySelectorAll('[role="menuitem"]');
-    if (!items.length) return;
-    const texts = Array.from(items).map((i) => i.textContent || "");
-    if (!texts.some((t) => /copy link|link kopieren/i.test(t))) return;   // nur Chat-Menüs
+    const first = menu.querySelector('[role="menuitem"]:not([data-tc-popout],[disabled],[aria-disabled="true"])');
+    if (!first || (!menu.querySelector(chatMenuActions) &&
+      !/copy (?:chat )?link|link (?:zum chat )?kopieren|hide chat|chat ausblenden/i.test(menu.textContent))) return;
+    if (old?.dataset.tcPopout === lastChat) return;
+    old?.remove();
     const chat = lastChat;
-    const item = items[0].cloneNode(true);
-    item.setAttribute("data-tc-popout", "1");
-    item.removeAttribute("id");
-    const label = Array.from(item.querySelectorAll("*")).reverse().find((n) => n.children.length === 0 && n.textContent.trim());
-    if (label) label.textContent = "Pop out chat"; else item.textContent = "Pop out chat";
-    item.querySelectorAll("svg").forEach((s) => s.replaceWith(icon()));
-    item.addEventListener("click", (e) => {
-      e.preventDefault(); e.stopPropagation();
+    const item = document.createElement("div");
+    item.className = first.className;
+    item.setAttribute("role", "menuitem");
+    item.tabIndex = 0;
+    item.dataset.tcPopout = chat;
+    const glyph = document.createElement("span"), text = document.createElement("span");
+    glyph.className = first.querySelector(".fui-MenuItem__icon")?.className || "";
+    if (!glyph.className) glyph.style.marginInlineEnd = "8px";
+    glyph.append(icon());
+    text.className = first.querySelector(".fui-MenuItem__content")?.className || "";
+    text.textContent = popoutLabel();
+    item.append(glyph, text);
+    function choose(e) {
+      e.preventDefault(); e.stopImmediatePropagation();
       popout(chat);
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    }, true);
-    items[0].parentNode.insertBefore(item, items[0]);
+      item.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    }
+    item.addEventListener("click", choose);
+    item.addEventListener("keydown", e => { if (!e.repeat && (e.key === "Enter" || e.key === " ")) choose(e); });
+    first.before(item);
   }
 
-  // --- Pop-out-Knopf oben im Chat (neben "Open chat details")
+  // Teams changes the accessible name when the details pane is open. Prefer
+  // stable IDs, including the overflow menu in narrow layouts. Never inherit
+  // Teams' original action, disabled state, IDs or aria-controls.
+  const headerAnchors = [testId("chat-info-pane-button"), testId("chat-header-find-in-chat-search"), headerMore,
+    testId("chat-header-participant-button"),
+    'button[aria-label*="chat details" i],button[aria-label*="Chatdetails" i]'];
+  const headerSelector = headerAnchors.join(",");
+  const visible = el => el.checkVisibility({ visibilityProperty: true });
   function addHeaderButton() {
-    if (isPopout || document.querySelector("[data-tc-popout-btn]")) return;
-    const ref = document.querySelector('button[aria-label="Open chat details"], button[aria-label="Chatdetails öffnen"]');
+    const old = document.querySelector("[data-tc-popout-btn]");
+    if (!canPopout) { old?.remove(); return; }
+    const next = old?.nextElementSibling;
+    if (next?.matches(headerSelector) && visible(old) && visible(next)) return;
+    let ref;
+    for (const anchor of headerAnchors) {
+      ref = [...document.querySelectorAll(anchor)].find(b => b.matches('button,[role="button"]') &&
+        !b.closest('[role="menu"],[data-mid],[role="dialog"]') && visible(b));
+      if (ref) break;
+    }
+    if (old && old.nextElementSibling === ref) return;
+    old?.remove();
     if (!ref) return;
-    const btn = ref.cloneNode(true);
-    btn.setAttribute("data-tc-popout-btn", "1");
-    btn.setAttribute("aria-label", "Pop out chat");
-    btn.title = "Pop out chat";
-    btn.removeAttribute("id");
-    btn.querySelectorAll("svg").forEach((s, i) => { if (i === 0) s.replaceWith(icon()); else s.remove(); });
-    btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); popout(selectedChat()); }, true);
-    ref.parentNode.insertBefore(btn, ref);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = ref.className;
+    btn.dataset.tcPopoutBtn = "1";
+    btn.title = popoutLabel();
+    btn.setAttribute("aria-label", btn.title);
+    btn.append(icon());
+    btn.addEventListener("click", e => {
+      e.preventDefault(); e.stopImmediatePropagation();
+      popout(selectedChat());
+    });
+    ref.before(btn);
   }
+  window.addEventListener("resize", addHeaderButton);
 
   // Als DOM gebaut: Teams verlangt Trusted Types, HTML-Text (outerHTML) wird in der App blockiert
   const ICON_PATHS = [
@@ -672,8 +714,76 @@
     }
   }
   let wasCalling = false, leaveTimer = 0, clickedAt = 0;
+  const micSelector = testId("microphone-button") + ",#microphone-button";
+  // Only a confirmed mute by this arm in this call can be undone. Teams may
+  // redraw a toolbar, delay its answer, or forbid unmuting the participant.
+  let arm = null, pressingMic = false;
+  function forgetArm() {
+    if (!arm) return;
+    clearTimeout(arm.timeout);
+    arm.observer?.disconnect();
+    arm = null;
+  }
+  function callMic() {
+    const buttons = [...document.querySelectorAll(micSelector)].filter(b =>
+      b.matches('button,[role="button"],[role="switch"]') && b.getClientRects().length &&
+      visible(b) && !b.closest('[aria-hidden="true"]'));
+    if (buttons.length !== 1 || disabled(buttons[0])) return null;
+    const [button] = buttons;
+    // The accessible name describes the next action. Never send a blind
+    // shortcut when Teams does not tell us which way the control will go.
+    const label = (button.getAttribute("aria-label") || button.title || "").trim();
+    const state = button.dataset.state;
+    const muted = /^(unmute\b|(?:die )?stummschaltung(?: des mikrofons)? aufheben|mikrofon (?:aktivieren|einschalten))/i.test(label)
+      || /^(muted|off)$/i.test(state);
+    const live = /^(mute\b|(?:mikrofon )?stumm\s*schalten|mikrofon (?:deaktivieren|ausschalten))/i.test(label)
+      || /^(unmuted|on)$/i.test(state);
+    return muted !== live ? { button, muted } : null;
+  }
+  function pressMic(button) {
+    pressingMic = true;
+    try { button.click(); } finally { pressingMic = false; }
+  }
+  function applyArm() {
+    if (!arm) return;
+    if (!wasCalling || !document.querySelector(hangup) || document.querySelector(preview)?.checkVisibility()) return forgetArm();
+    const mic = callMic();
+    if (!mic) {
+      // Teams can disable the control while the requested change is in
+      // flight. Wait for its confirmation within the original time limit.
+      if (arm.confirmed || (arm.button && !arm.button.isConnected)) forgetArm();
+      return;
+    }
+    if (!arm.button) {
+      if (mic.muted) return forgetArm(); // joined muted or already muted by hand
+      arm.button = mic.button;
+      arm.observer = new MutationObserver(applyArm);
+      arm.observer.observe(mic.button, { attributes: true,
+        attributeFilter: ["data-state", "aria-label", "title", "aria-disabled", "disabled"] });
+      pressMic(mic.button);
+    } else if (mic.button !== arm.button || (arm.confirmed && !mic.muted)) {
+      forgetArm();
+    } else if (mic.muted) {
+      arm.confirmed = true;
+      clearTimeout(arm.timeout);
+      if (arm.down) { forgetArm(); pressMic(mic.button); }
+    }
+  }
+  chrome.runtime.onMessage.addListener(m => {
+    if (m.type !== "mic-arm" || window !== top || chrome.runtime.id !== "teams-app") return;
+    if (m.muted === true) {
+      if (arm) { arm.down = false; return; }
+      arm = { timeout: setTimeout(forgetArm, 2000) };
+    } else if (m.muted === false && arm?.button) arm.down = true;
+    else return forgetArm();
+    applyArm();
+  });
+  window.addEventListener("keydown", e => {
+    if (arm && (e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyM") forgetArm();
+  }, true);
   document.addEventListener("click", e => {
-    if (e.target.closest?.(hangup)) clickedAt = Date.now();
+    if (!pressingMic && e.target.closest?.(micSelector)) forgetArm();
+    if (e.target.closest?.(hangup)) { clickedAt = Date.now(); forgetArm(); }
     if (wasPreview && e.target.closest?.('[data-tid="prejoin-cancel-button"]')) canceled = true;
   }, true);
   function checkCallingUi() {
@@ -688,26 +798,27 @@
       leaveTimer = setTimeout(() => {
         leaveTimer = 0;
         if (document.querySelector(hangup)) return;
-        if (document.querySelector('[data-tid="microphone-button"],#microphone-button,[data-tid="video-button"],#video-button')) {
+        if (document.querySelector(micSelector + ',[data-tid="video-button"],#video-button')) {
           checkCallingUi(); return;
         }
         wasCalling = false;
         chrome.runtime.sendMessage({ type: "call-ui", active: false });
       }, Date.now() - clickedAt < 2000 ? 300 : 1800);
     }
+    if (arm && (!arm.button?.isConnected || leaveTimer)) applyArm();
     checkPreview(wasCalling);
   }
 
   let readySent = false, mainChat = "", mainChatTimer = 0;
   function checkReady() {
-    if (isPopout && !readySent && window === top && document.querySelector('[role="treeitem"][data-item-type="chat"]')) {
+    if (isPopout && !readySent && window === top && [...document.querySelectorAll(chatRow)].some(chatIdOf)) {
       readySent = true;
       chrome.runtime.sendMessage({ type: "spare-ready" });
     }
   }
   new MutationObserver(() => {
     if (!isPopout && window === top) {     // Hauptfenster: offenen Chat melden, damit das Reservefenster mitläuft
-      const c = (CHAT_RE.exec(openThread()) || [""])[0];
+      const c = openThread() || selectedRow();
       if (c && c !== mainChat) {
         mainChat = c;
         clearTimeout(mainChatTimer);
@@ -720,5 +831,6 @@
     document.querySelectorAll('[role="menu"]').forEach(addMenuItem);
     checkInApp();
     addHeaderButton();
-  }).observe(document, { childList: true, subtree: true });
+  }).observe(document, { childList: true, subtree: true, attributes: true,
+    attributeFilter: ["data-track-thread-id", "aria-selected", "data-fui-tree-item-value", "data-item-type", "data-tid", "data-testid"] });
 })();

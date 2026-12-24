@@ -1,8 +1,20 @@
 // Run through isolated.sh with a private PipeWire server.
-const { audioPreferences, applications } = require("../app/audio");
+const { audioPreferences, applications, headsetState } = require("../app/audio");
 const { execFileSync } = require("node:child_process");
 const assert = require("node:assert/strict");
 assert.equal(process.env.PULSE_SERVER, "unix:" + process.env.HOME + "/run/pulse/native");
+const sample = { index: 1, name: "bluez_input.mock", properties: { "device.form_factor": "headset" },
+  volume: { mono: { value: 0 } }, mute: false };
+const stream = { source: 1, properties: { "application.name": "teams-app" } };
+assert.deepEqual(headsetState([sample], [stream]), { id: 1, muted: true });
+assert.deepEqual(headsetState([{ ...sample, volume: { left: { value: 0 }, right: { value: 1 } } }], [stream]),
+  { id: 1, muted: false });
+for (const other of [{ ...stream, corked: true }, { ...stream, properties: { "application.name": "Other" } },
+  { ...stream, properties: { ...stream.properties, "stream.capture.sink": "true" } }])
+  assert.equal(headsetState([sample], [other]), null);
+for (const other of [{ ...sample, name: "headset.monitor" }, { ...sample, name: "laptop", properties: {} },
+  { ...sample, volume: {} }]) assert.equal(headsetState([other], [stream]), null);
+assert.equal(headsetState([sample, { ...sample, index: 2 }], [stream, { ...stream, source: 2 }]), null);
 const sleep = n => new Promise(r => setTimeout(r, n));
 const pulse = (...args) => execFileSync("pactl", args).toString().trim();
 const list = k => JSON.parse(pulse("-f", "json", "list", k));
@@ -33,6 +45,8 @@ async function until(check) {
   const ids = load();
   const pick = (key, label) => prefs.menu(key).submenu.find(o => o.label === label);
   await until(() => assert(pick("playback", "Headset") && pick("record", "MicB")));
+  assert.equal(prefs.rotateMenu().checked, true);
+  prefs.rotateMenu().click({ checked: false });
   verify("Base", "MicA");
   const apps = await applications();
   assert(apps.some(item => item.label.includes("Another")));
@@ -47,6 +61,9 @@ async function until(check) {
   prefs.close();
   prefs = audioPreferences(save, () => {});
   await until(() => assert(pick("playback", "Headset")?.checked && pick("record", "MicB")?.checked));
+  assert.equal(prefs.rotateMenu().checked, false);
+  prefs.rotateMenu().click({ checked: true });
+  assert.equal(prefs.rotateMenu().checked, true);
   for (const key of ["playback", "record"]) prefs.menu(key).submenu[0].click();
   await until(() => verify("Base", "MicA"));
   console.log("OK – device choice, reconnect, saved settings, reset and monitor isolation");

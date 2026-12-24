@@ -6,11 +6,14 @@ P="$(cd "$(dirname "$0")" && pwd)"
 [ -x ~/.local/share/teams-app/electron/electron ] || { echo "Electron fehlt unter ~/.local/share/teams-app/electron" >&2; exit 1; }
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/256x256/apps
 ln -sf "$P/bin/teams-app" ~/.local/bin/teams-app
-install -m 644 "$P/app/icon.png" ~/.local/share/icons/hicolor/256x256/apps/teams-app.png
+icon="$HOME/.local/share/icons/hicolor/256x256/apps/teams-app.png"
+install -m 644 "$P/app/icon.png" "$icon"
 # Plasma kann beim Autostart einen anderen PATH haben als die Shell.
 desktop=~/.local/share/applications/teams-app.desktop
 while IFS= read -r line; do
   case "$line" in
+    # Papirus löst den Namen teams-app sonst zum eigenen teams.svg auf.
+    "Icon=teams-app") printf 'Icon=%s\n' "$icon" ;;
     "Exec=teams-app "*) printf 'Exec="%s" %s\n' "$HOME/.local/bin/teams-app" "${line#Exec=teams-app }" ;;
     *) printf '%s\n' "$line" ;;
   esac
@@ -30,6 +33,9 @@ printf '[portal]\nDBusName=org.freedesktop.impl.portal.desktop.teamsapp\nInterfa
 { cat /usr/share/xdg-desktop-portal/kde-portals.conf; echo "org.freedesktop.impl.portal.ScreenCast=teamsapp;kde"; } \
   > ~/.config/xdg-desktop-portal/kde-portals.conf
 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null || true
+
+# Mikrofon über KRdp: ohne diese Regel bleibt es nach dem Aufwachen manchmal stumm. Wirkt ab der nächsten RDP-Verbindung.
+install -Dm 644 "$P/pipewire/teams-companion.conf" ~/.config/pipewire/client.conf.d/teams-companion.conf
 
 # Benachrichtigungskarten zeigt die App selbst (app/toast.html); das KWin-Skript hält sie unten rechts,
 # die Fensterregel verhindert, dass sie beim Erscheinen den Fokus nehmen. Der frühere GTK-Dienst entfällt.

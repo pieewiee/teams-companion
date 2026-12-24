@@ -1,30 +1,30 @@
 #!/usr/bin/python3
 """Bildschirmfreigabe der Teams-App mit eigener Auswahl statt Plasma-Dialog.
 
-Unter Wayland läuft jede Aufnahme über das Portal; dessen KDE-Teil (xdg-desktop-portal-kde) fragt per Dialog,
-außer die Sitzung bringt gültige Wiederherstellungsdaten mit. Dieser Dienst sitzt als ScreenCast-Teil
-zwischen Portal und KDE-Teil (portals.conf), reicht alles unverändert durch und setzt nur dann
-Wiederherstellungsdaten ein, wenn die Teams-App kurz vorher über Select() gemeldet hat, was der Benutzer
-in ihrer Auswahl angeklickt hat. Für diese Auswahl liefert Sources() Bildschirme und Fenster samt Vorschaubild.
+Unter Wayland läuft jede Aufnahme über das Portal; dessen KDE-Teil (xdg-desktop-portal-kde) fragt per Dialog.
+Dieser Dienst sitzt als ScreenCast-Teil zwischen Portal und KDE-Teil (portals.conf) und reicht alles unverändert
+durch. Nur wenn die Teams-App kurz vorher über Select() gemeldet hat, was der Benutzer in ihrer Auswahl
+angeklickt hat, bedient er die Sitzung selbst: KWin nimmt das Fenster über seine Kennung oder den Bildschirm
+über seinen Namen auf (zkde_screencast). Für die Auswahl liefert Sources() Bildschirme und Fenster samt Vorschaubild.
 
 D-Bus: Name org.freedesktop.impl.portal.desktop.teamsapp
   /org/freedesktop/portal/desktop  org.freedesktop.impl.portal.ScreenCast   (für das Portal)
   /net/local/TeamsShare            net.local.TeamsShare: Sources() Select(Kennung oder "") Active() Report(s)
 
-Die Auswahl gilt nur für den Teams-Prozess und dessen Kinder. Kann die Herkunft nicht bestätigt werden,
-bleibt der KDE-Dialog zuständig. Fenster werden über Programm + Titel wiedergefunden; bei zwei Fenstern
-mit gleichem Titel nimmt KDE das erste. Ausbau: eigener KDE-Portal-Patch mit Fenster-Kennung.
+Die Auswahl gilt nur für den Teams-Prozess und dessen Kinder. Kann die Herkunft nicht bestätigt werden oder
+bietet KWin die Aufnahme nicht an (Plasma vor 6.8), bleibt der KDE-Dialog zuständig.
 """
-import base64, itertools, json, os, struct, subprocess, time
+import base64, itertools, json, os, select, socket, struct, time
 from concurrent.futures import ThreadPoolExecutor
-from gi.repository import Gio, GLib
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, Gio, GLib
 
 NAME = "org.freedesktop.impl.portal.desktop.teamsapp"
 KDE, OBJ = "org.freedesktop.impl.portal.desktop.kde", "/org/freedesktop/portal/desktop"
 SC, SES, REQ, OWN = ("org.freedesktop.impl.portal.ScreenCast", "org.freedesktop.impl.portal.Session",
                      "org.freedesktop.impl.portal.Request", "net.local.TeamsShare")
 THUMB_W = 320
-START_MS, TRIES = 300, 4          # so lange darf KDE für einen Start ohne Dialog brauchen; Versuche je Fenster
 XML = """<node>
  <interface name="org.freedesktop.impl.portal.ScreenCast">
   <method name="CreateSession"><arg type="o" direction="in"/><arg type="o" direction="in"/><arg type="s" direction="in"/>
@@ -47,71 +47,124 @@ XML = """<node>
   <method name="Report"><arg type="s" direction="in"/></method>
  </interface>
 </node>"""
-# KWin-Skript: Bildschirme und Fenster melden. Programmkennung wie im Plasma-Fensterprotokoll (darüber sucht KDE).
+# KWin-Skript: Bildschirme und Fenster melden, oberstes Fenster zuerst.
 KWIN_JS = """
-const s = [], w = [], all = [], list = workspace.windowList(), order = workspace.stackingOrder, pos = new Map();
-for (const o of workspace.screens) s.push({ name: o.name, x: o.geometry.x, y: o.geometry.y, w: o.geometry.width, h: o.geometry.height });
-// alle Fenster in Reihenfolge ihrer Entstehung: so geht KDE sie beim Wiederfinden durch
-for (const c of list) if (c.normalWindow || c.dialog || c.utility) { pos.set(c, all.length); all.push([c.desktopFileName || c.resourceClass, c.caption]); }
-for (let i = order.length - 1; i >= 0; i--) {          // Anzeige: oberstes Fenster zuerst
+const s = [], w = [], order = workspace.stackingOrder;
+for (const o of workspace.screens) s.push({ id: o.name, name: o.name, x: o.geometry.x, y: o.geometry.y, w: o.geometry.width, h: o.geometry.height });
+for (let i = order.length - 1; i >= 0; i--) {
     const c = order[i];
-    if (!c.normalWindow || c.skipTaskbar || /^Teams-(Benachrichtigung|Freigabe)/.test(c.caption)) continue;
-    w.push({ id: String(c.internalId), n: pos.get(c), app: c.desktopFileName || c.resourceClass, title: c.caption,
-             w: Math.round(c.frameGeometry.width), h: Math.round(c.frameGeometry.height), min: c.minimized, out: c.output.name });
+    if (c.deleted || !c.normalWindow || c.skipTaskbar || !c.caption.trim() || /^Teams-(Benachrichtigung|Freigabe)/.test(c.caption)) continue;
+    w.push({ id: String(c.internalId), title: c.caption, w: Math.round(c.frameGeometry.width), h: Math.round(c.frameGeometry.height),
+             min: c.minimized, out: c.output.name });
 }
-callDBus("%s", "/net/local/TeamsShare", "%s", "Report", JSON.stringify({ screens: s, windows: w, all: all }));
+callDBus("%s", "/net/local/TeamsShare", "%s", "Report", JSON.stringify({ screens: s, windows: w }));
 """ % (NAME, OWN)
 
 def log(*a): print(*a, flush=True)
-def vdict(v): return {k: v.lookup_value(k, None) for k in v.keys()}      # a{sv} → dict mit Variant-Werten
-def qstr(s): b = s.encode("utf-16-be"); return struct.pack(">I", len(b)) + b
-def restore_data(sel):
-    """Wiederherstellungsdaten im Format von xdg-desktop-portal-kde: ("KDE", 1, QVariantMap als QDataStream)."""
-    n, body = 0, b""
-    outs, wins = sel.get("outputs") or [], sel.get("windows") or []
-    if outs:
-        n += 1
-        body += (qstr("outputs") + struct.pack(">IBI", 9, 0, len(outs)) +
-                 b"".join(struct.pack(">IB", 10, 0) + qstr(str(o)) for o in outs))
-    if wins:
-        name = b"QList<WindowRestoreInfo>\0"
-        n += 1
-        body += (qstr("windows") + struct.pack(">IBI", 65536, 0, len(name)) + name + struct.pack(">I", len(wins)) +
-                 b"".join(qstr(str(a)) + qstr(str(t)) for a, t in wins))
-    return GLib.Variant("(suv)", ("KDE", 1, GLib.Variant("ay", struct.pack(">I", n) + body)))
-# Selbstprüfung gegen echte Daten, die KDE am 17.12.2026 selbst erzeugt hat (Ausschnitt "outputs")
-assert bytes(restore_data({"outputs": ["0x0"]})[2]).hex() == ("00000001" "0000000e006f007500740070007500740073"
-    "00000009" "00" "00000001" "0000000a" "00" "00000006003000780030"), "restore_data"
 
 
-def lev(a, b):
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a):
-        cur = [i + 1]
-        for j, cb in enumerate(b):
-            cur.append(min(prev[j + 1] + 1, cur[j] + 1, prev[j] + (ca != cb)))
-        prev = cur
-    return prev[-1]
+class KWin:
+    """Aufnahme direkt bei KWin: kleiner Wayland-Client für zkde_screencast_unstable_v1. Ausgänge und Fenster
+    werden über Name bzw. Kennung bestimmt, KWin antwortet mit dem PipeWire-Knoten. Jeder Fehler ist ein OSError."""
+    def __init__(self, lost):
+        self.lost, self.last, self.handlers, self.globals, self.buf = lost, 1, {1: self.on_display}, {}, b""
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(2)
+        try:
+            self.sock.connect(os.path.join(GLib.get_user_runtime_dir(), os.environ.get("WAYLAND_DISPLAY") or "wayland-0"))
+            self.registry = self.new(self.on_registry)
+            self.request(1, 1, struct.pack("=I", self.registry))                       # wl_display.get_registry
+            self.sync()
+            offered = [n for n, (iface, _v) in self.globals.items() if iface == "zkde_screencast_unstable_v1"]
+            if not offered: raise OSError("KWin bietet die Aufnahme nicht an")
+            self.screencast = self.bind(offered[0], 6, lambda op, b: None)
+        except OSError:
+            self.sock.close()
+            raise
+        GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.on_ready)
 
-def window_selection(app, title, all_windows):
-    """Fenster über Programm + Titel; liefert die Varianten, die nacheinander zu versuchen sind.
-    xdg-desktop-portal-kde 6.8 (tryMatchWindows) geht die Fenster des Programms in Reihenfolge durch und nimmt
-    neben dem genauen Treffer zusätzlich ein früheres Fenster mit ähnlichem Titel (Abstand < halbe Titellänge);
-    dann stimmt die Anzahl nicht und es fragt doch per Dialog. Dagegen hilft ein zweiter Eintrag, der nichts
-    trifft: die Anzahl stimmt wieder, das gewählte Fenster bleibt der erste Stream. Weil KDEs Abstandsrechnung
-    ein uninitialisiertes Feld liest, ist bei früheren Fenstern desselben Programms nicht sicher vorhersagbar,
-    welche Variante gilt: die wahrscheinlichere zuerst, die andere als Ausweichvariante."""
-    best = None
-    for a, t in all_windows:
-        if a != app: continue
-        if t == title: break
-        d = lev(t, title)
-        if best is None or d < best: best = d
-    plain, padded = {"windows": [[app, title]]}, {"windows": [[app, title], ["net.local.teams-share.none", "-"]]}
-    if best is None: return [plain]                      # erstes Fenster des Programms: eindeutig
-    return [padded, plain] if best < len(title.encode("utf-16-le")) // 4 else [plain, padded]
-assert len(window_selection("d", "CRIPScripts — Dolphin", [["d", "Screenshots — Dolphin"], ["d", "CRIPScripts — Dolphin"]])[0]["windows"]) == 2, "ähnlicher Titel davor"
-assert len(window_selection("d", "CRIPScripts — Dolphin", [["d", "CRIPScripts — Dolphin"], ["d", "Screenshots — Dolphin"]])) == 1, "erstes Fenster"
+    @staticmethod
+    def text(s):
+        b = s.encode() + b"\0"
+        return struct.pack("=I", len(b)) + b + b"\0" * (-len(b) % 4)
+    @staticmethod
+    def read_text(b, at=0):
+        return b[at + 4:at + 3 + struct.unpack_from("=I", b, at)[0]].decode("utf-8", "replace")
+    def new(self, handler):
+        self.last += 1
+        self.handlers[self.last] = handler
+        return self.last
+    def request(self, obj, op, body=b""):
+        self.sock.sendall(struct.pack("=II", obj, (len(body) + 8) << 16 | op) + body)
+    def bind(self, name, version, handler):
+        iface, offered = self.globals[name]
+        obj = self.new(handler)
+        self.request(self.registry, 0, struct.pack("=I", name) + self.text(iface) + struct.pack("=II", min(version, offered), obj))
+        return obj
+    def on_display(self, op, b):
+        if op == 0: raise OSError("Wayland: " + self.read_text(b, 8))
+        self.handlers.pop(struct.unpack("=I", b)[0], None)                              # delete_id
+    def on_registry(self, op, b):
+        name = struct.unpack_from("=I", b)[0]
+        if op: self.globals.pop(name, None)
+        else: self.globals[name] = (self.read_text(b, 4), struct.unpack("=I", b[-4:])[0])
+    def pump(self):
+        data = self.sock.recv(65536)
+        if not data: raise OSError("KWin hat die Verbindung beendet")
+        self.buf += data
+        while len(self.buf) >= 8:
+            obj, word = struct.unpack_from("=II", self.buf)
+            if len(self.buf) < word >> 16: break
+            body, self.buf = self.buf[8:word >> 16], self.buf[word >> 16:]
+            if obj in self.handlers: self.handlers[obj](word & 0xffff, body)
+    def sync(self):
+        done = []
+        self.request(1, 0, struct.pack("=I", self.new(lambda op, b: done.append(op))))
+        while not done: self.pump()
+    def on_ready(self, *_):
+        # Eine Portal-Anfrage im selben Durchlauf kann die Nachricht schon gelesen haben: nicht darauf warten.
+        try:
+            if select.select([self.sock], [], [], 0)[0]: self.pump()
+        except OSError as e:
+            self.close(e)
+            return False
+        return True
+    def close(self, why):
+        log("KWin-Verbindung:", why)
+        self.sock.close()
+        self.lost()
+
+    def stream(self, kind, target, cursor, closed):
+        """Aufnahme beginnen → (Strom, PipeWire-Knoten, Seriennummer). closed() meldet ihr Ende durch KWin."""
+        got = {}
+        def event(op, b):
+            if op == 0:
+                got["closed"] = True
+                if "node" in got: closed()
+            elif op == 1: got["node"] = struct.unpack("=I", b)[0]
+            elif op == 2: got["error"] = self.read_text(b)
+            elif op == 3: got["serial"] = struct.unpack("=I", b[:4])[0] << 32 | struct.unpack("=I", b[4:])[0]
+        outputs, names = [], {}
+        if kind == "output":
+            for name in [n for n, (iface, _v) in self.globals.items() if iface == "wl_output"]:
+                def info(op, b, i=len(outputs)):
+                    if op == 4: names[self.read_text(b)] = i
+                outputs.append(self.bind(name, 4, info))
+            self.sync()
+            if target not in names: raise OSError("Bildschirm nicht gefunden")
+        obj = self.new(event)
+        what = struct.pack("=I", outputs[names[target]]) if kind == "output" else self.text(target)
+        self.request(self.screencast, 0 if kind == "output" else 1, struct.pack("=I", obj) + what + struct.pack("=I", cursor))
+        try:
+            while "node" not in got and "error" not in got and "closed" not in got: self.pump()
+        finally:
+            if "node" not in got: self.stop(obj)
+            for o in outputs: self.request(o, 0)                                # wl_output.release
+        if "node" not in got: raise OSError(got.get("error") or "Aufnahme beendet")
+        return obj, got["node"], got.get("serial")
+    def stop(self, obj):
+        self.handlers[obj] = lambda op, b: None
+        self.request(obj, 0)
 
 
 def process_info(pid):
@@ -131,9 +184,10 @@ def belongs_to(pid, owner):
 
 class Service:
     def __init__(self, loop):
-        self.loop, self.pending, self.sessions, self.frontend, self.last = loop, None, {}, "", {"screens": [], "windows": [], "all": []}
-        self.chosen = {}                  # Sitzung → (Varianten, App-Kennung, Optionen) aus der Auswahl der Teams-App
-        self.sources_inv, self.seq, self.pool = [], itertools.count(1), ThreadPoolExecutor(8)
+        self.loop, self.pending, self.sessions, self.last = loop, None, {}, {"screens": [], "windows": []}
+        self.callers, self.started = set(), time.monotonic()   # wer die ScreenCast-Schnittstelle schon benutzt hat
+        self.kwin = None                  # Verbindung zu KWin, erst bei Bedarf
+        self.sources_inv, self.seq, self.pool = [], itertools.count(1), ThreadPoolExecutor(1)   # KWin zeichnet die Bilder nacheinander
         self.info = Gio.DBusNodeInfo.new_for_xml(XML)
         self.iface = {i.name: i for i in self.info.interfaces}
 
@@ -147,7 +201,7 @@ class Service:
 
     # ------------------------------------------------------------ Portal → KDE durchreichen
     def sc_prop(self, conn, sender, path, iface, prop):
-        self.frontend = sender
+        self.callers.add(sender)
         try:
             v = conn.call_sync(KDE, OBJ, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (SC, prop)),
                                None, 0, 3000, None).unpack()[0]
@@ -175,79 +229,80 @@ class Service:
             return False
 
     def sc_call(self, conn, sender, path, iface, method, params, inv):
-        self.frontend = sender
+        self.callers.add(sender)
         handle, session = params[0], params[1]
+        own = self.sessions.get(session, {}).get("target")
         if method == "CreateSession":
-            self.add_session(session)
-        if method == "SelectSources" and self.selected_by_owner(session, sender):
-            base = vdict(params.get_child_value(3))
-            self.chosen[session] = (self.pending[0], params[2], base)          # Varianten, App-Kennung, Optionen
-            params = self.select_params(handle, session, 0)
-            log("Auswahl der Teams-App eingesetzt:", json.dumps(self.pending[0][0], ensure_ascii=False)[:200])
-        if method == "Start" and len(self.chosen.get(session, [[]])[0]) > 1:
-            return self.start_try(inv, params, 0)
-        self.forward(inv, handle, handle, method, params)
+            own = self.pending[0] if self.selected_by_owner(session, sender) else None
+            self.add_session(session, own)
+        if own: return inv.return_value(GLib.Variant("(ua{sv})", self.own_session(session, method, params)))
+        self.forward(inv, handle, method, params)
 
-    def select_params(self, handle, session, n):
-        variants, app, base = self.chosen[session]
-        return GLib.Variant("(oosa{sv})", (handle, session, app, dict(base, restore_data=restore_data(variants[n % len(variants)]))))
+    def capture(self):                    # Verbindung zu KWin; OSError, wenn es die Aufnahme nicht anbietet
+        if not self.kwin: self.kwin = KWin(self.kwin_lost)
+        return self.kwin
 
-    def forward(self, inv, front_handle, kde_handle, method, params, done=None):
+    def kwin_lost(self):
+        self.kwin = None
+        for path, s in list(self.sessions.items()):
+            if s["target"]: self.end_session(path)
+
+    def own_session(self, path, method, params):
+        """Sitzung zur Auswahl der Teams-App: ohne KDE und ohne Dialog → (Antwortcode, Ergebnisse)."""
+        s = self.sessions[path]
+        if method == "SelectSources":
+            mode = params.get_child_value(3).lookup_value("cursor_mode", GLib.VariantType("u"))
+            if mode: s["cursor"] = mode.unpack()
+        if method != "Start": return 0, {}
+        try:
+            s["stream"], node, serial = self.capture().stream(*s["target"], s["cursor"], lambda: self.end_session(path))
+        except OSError as e:
+            log("Aufnahme gescheitert:", e)
+            return 2, {}
+        log("Auswahl der Teams-App aufgenommen:", s["target"][0])
+        meta = {"source_type": GLib.Variant("u", 1 if s["target"][0] == "output" else 2)}
+        if serial is not None: meta["pipewire-serial"] = GLib.Variant("t", serial)
+        return 0, {"streams": GLib.Variant("a(ua{sv})", [(node, meta)])}
+
+    def forward(self, inv, handle, method, params):
         """Aufruf an KDE weitergeben; solange er läuft, reicht ein Request-Objekt den Abbruch des Portals durch."""
-        reg = self.conn.register_object(front_handle, self.iface[REQ],
-                                        lambda c, s, p, i, m, a, v: (self.kde(kde_handle, REQ, "Close", None), v.return_value(None)), None, None)
+        reg = self.conn.register_object(handle, self.iface[REQ],
+                                        lambda c, s, p, i, m, a, v: (self.kde(handle, REQ, "Close", None), v.return_value(None)), None, None)
         def finished(c, res):
             self.conn.unregister_object(reg)
             try: out = c.call_finish(res)
             except GLib.Error as e:
                 return inv.return_gerror(e)
-            if not done or not done(out): inv.return_value(out)
+            inv.return_value(out)
         self.kde(OBJ, SC, method, params, finished)
 
-    def start_try(self, inv, params, n):
-        """Start für ein Fenster, bei dem KDEs Zuordnung unsicher ist: Antwortet KDE nicht sofort, zeigt es seinen
-        Dialog. Dann die Anfrage zurückziehen und die andere Variante versuchen; der letzte Versuch bleibt
-        stehen, damit schlimmstenfalls der Plasma-Dialog die Auswahl übernimmt."""
-        handle, session = params[0], params[1]
-        kde_handle = "%s_t%d" % (handle, n)
-        state = {"given_up": False}
-        last = n >= TRIES - 1
-        def give_up():
-            state["given_up"] = True
-            self.kde(kde_handle, REQ, "Close", None)
-            return False
-        timer = 0 if last else GLib.timeout_add(START_MS, give_up)
-        def done(out):
-            if timer and not state["given_up"]: GLib.source_remove(timer)
-            if not state["given_up"] or out.unpack()[0] == 0: return False     # Ergebnis gilt
-            log("Fenster-Zuordnung: Versuch %d ohne Erfolg, nächste Variante" % (n + 1))
-            def again(c, res):
-                try: c.call_finish(res)
-                except GLib.Error as e: return inv.return_gerror(e)
-                self.start_try(inv, params, n + 1)
-            self.kde(OBJ, SC, "SelectSources", self.select_params(kde_handle + "s", session, n + 1), again)
-            return True
-        p = GLib.Variant("(oossa{sv})", (kde_handle, session, params[2], params[3], vdict(params.get_child_value(4))))
-        self.forward(inv, handle, kde_handle, "Start", p, done)
+    def end_session(self, path, tell=True):
+        s = self.sessions.pop(path, None)
+        if not s: return
+        self.conn.unregister_object(s["reg"])
+        if s["sub"]: self.conn.signal_unsubscribe(s["sub"])
+        if s["stream"] and self.kwin:
+            try: self.kwin.stop(s["stream"])
+            except OSError: pass          # die Verbindung meldet ihr Ende selbst
+        if tell: self.conn.emit_signal(None, path, SES, "Closed", None)
 
-    def add_session(self, path):
-        def drop():
-            s = self.sessions.pop(path, None)
-            self.chosen.pop(path, None)
-            if s: self.conn.unregister_object(s[0]); self.conn.signal_unsubscribe(s[1])
+    def add_session(self, path, target):
         def call(c, sender, p, i, method, a, inv):
-            self.kde(path, SES, "Close", None); inv.return_value(None); drop()
-        def closed(*_):
-            self.conn.emit_signal(None, path, SES, "Closed", None); drop()
+            if not target: self.kde(path, SES, "Close", None)
+            inv.return_value(None); self.end_session(path, tell=False)
         reg = self.conn.register_object(path, self.iface[SES], call, lambda *a: GLib.Variant("u", 1), None)
-        sub = self.conn.signal_subscribe(KDE, SES, "Closed", path, None, Gio.DBusSignalFlags.NONE, closed)
-        self.sessions[path] = (reg, sub)
+        sub = 0 if target else self.conn.signal_subscribe(KDE, SES, "Closed", path, None, Gio.DBusSignalFlags.NONE,
+                                                          lambda *_: self.end_session(path))
+        self.sessions[path] = {"reg": reg, "sub": sub, "target": target, "cursor": 1, "stream": 0}
 
     # ------------------------------------------------------------ für die Teams-App
     def own_call(self, conn, sender, path, iface, method, params, inv):
         if method == "Select":
             try:
                 sel = self.selection(params[0]) if params[0] else None   # Kennung aus der letzten Sources()-Antwort
+                if sel:                   # Gibt es das Ziel noch? Sonst fragt die App über Plasma.
+                    kwin = self.capture()
+                    kwin.stop(kwin.stream(*sel, 1, lambda: None)[0])
                 # main.js startet busctl direkt. Die Auswahl an dessen Elternprozess binden.
                 pid, _ = process_info(self.bus_pid(sender))
                 owner = (pid, process_info(pid)[1])
@@ -264,7 +319,17 @@ class Service:
                                        GLib.Variant("(s)", ("org.freedesktop.portal.Desktop",)), None, 0, 2000, None).unpack()[0]
             except GLib.Error:
                 owner = None
-            inv.return_value(GLib.Variant("(b)", (bool(owner) and owner == self.frontend,)))
+            active = bool(owner) and owner in self.callers
+            if owner and not active and time.monotonic() - self.started < 2:
+                # Gerade erst gestartet: Das Portal meldet sich kurz nach uns.
+                GLib.timeout_add(50, lambda: (self.own_call(conn, sender, path, iface, method, params, inv), False)[1])
+                return
+            try:
+                if active: self.capture()
+            except OSError as e:
+                log("Eigene Auswahl nicht möglich:", e)
+                active = False
+            inv.return_value(GLib.Variant("(b)", (active,)))
         elif method == "Sources":
             self.sources_inv.append(inv)
             if len(self.sources_inv) == 1: self.run_kwin()
@@ -307,61 +372,33 @@ class Service:
         GLib.idle_add(lambda: ([reply(inv) for inv in waiting], False)[1])
 
     def thumbs2(self, data):
-        for s in data["screens"]: s["id"] = "%dx%d" % (s["x"], s["y"])       # so nennt KDE einen Bildschirm
-        seen = set()                     # zwei Fenster mit gleichem Programm und Titel kann KDE nicht unterscheiden:
-        first = set()                    # wählbar ist nur das ältere, das andere wird als "dup" markiert
-        for i, (a, t) in enumerate(data["all"]):
-            if (a, t) not in seen: seen.add((a, t)); first.add(i)
-        for w in data["windows"]: w["dup"] = w.pop("n") not in first
         self.last = data
-        jobs = [(x, self.selection(x["id"])) for x in data["screens"] + [w for w in data["windows"] if not w["min"] and not w["dup"]]]
-        for item, thumb in zip([j[0] for j in jobs], self.pool.map(lambda j: self.thumb(*j), jobs)):
-            item["thumb"] = thumb
+        for item in data["screens"] + data["windows"]: item["thumb"] = self.thumb(item)
         return json.dumps(data, ensure_ascii=False)
 
-    def selection(self, sid):            # Kennung aus Sources() → Varianten der Auswahl für KDE
-        for x in self.last["screens"]:
-            if x["id"] == sid: return [{"outputs": [sid]}]
-        for x in self.last["windows"]:
-            if x["id"] == sid: return window_selection(x["app"], x["title"], self.last["all"])
+    def selection(self, sid):            # Kennung aus Sources() → Ziel für KWin
+        for kind, key in (("output", "screens"), ("window", "windows")):
+            if any(x["id"] == sid for x in self.last[key]): return kind, sid
         raise KeyError(sid)
 
-    def thumb(self, item, variants):
-        """Ein Vorschaubild: kurze eigene Sitzung direkt beim KDE-Teil, ein Bild, wieder schließen."""
-        tag = "%d_%d" % (os.getpid(), next(self.seq))
-        ses = "/org/freedesktop/portal/desktop/session/teamsthumb/s" + tag
-        def call(method, sig, args, i, timeout):
-            req = "/org/freedesktop/portal/desktop/request/teamsthumb/r%s_%d" % (tag, i)
+    def thumb(self, item):
+        """Ein Vorschaubild von KWin, auch von minimierten Fenstern. Ohne Bild bleibt die Kachel wählbar."""
+        read, write = os.pipe()
+        with open(read, "rb") as pipe:
             try:
-                return self.conn.call_sync(KDE, OBJ, SC, method, GLib.Variant(sig, (req, ses) + args), None, 0, timeout, None).unpack()
-            except GLib.Error:                 # z. B. Titel hat sich geändert: KDE würde fragen → Anfrage sofort zurückziehen
-                try: self.conn.call_sync(KDE, req, REQ, "Close", None, None, 0, 1000, None)
-                except GLib.Error: pass
-                return None
-        try:
-            if not call("CreateSession", "(oosa{sv})", ("", {}), 0, 2000): return ""
-            r = None
-            for n in range(TRIES if len(variants) > 1 else 1):
-                opts = {"types": GLib.Variant("u", 3), "cursor_mode": GLib.Variant("u", 1), "restore_data": restore_data(variants[n % len(variants)])}
-                if not call("SelectSources", "(oosa{sv})", ("", opts), 2 * n + 1, 2000): return ""
-                r = call("Start", "(oossa{sv})", ("", "", {}), 2 * n + 2, START_MS if len(variants) > 1 else 1200)
-                if r and r[0] == 0: break
-            if not r or r[0] != 0 or not r[1].get("streams"): return ""
-            node, meta = r[1]["streams"][0]
-            # Immer die echte Größe des Streams anfordern und erst danach verkleinern: KWin stellt einen
-            # virtuellen (Remote-)Bildschirm sonst auf die angeforderte Größe um.
-            w, h = meta.get("size") or (item["w"], item["h"])
-            if w < 16 or h < 16: return ""
-            p = subprocess.run(["gst-launch-1.0", "-q", "pipewiresrc", "path=%d" % node, "num-buffers=1", "!",
-                                "video/x-raw,width=%d,height=%d" % (w, h), "!", "videoconvert", "!", "videoscale", "!",
-                                "video/x-raw,width=%d,height=%d" % (THUMB_W, max(16, round(THUMB_W * h / w))), "!",
-                                "jpegenc", "quality=70", "!", "fdsink"], capture_output=True, timeout=3)
-            return base64.b64encode(p.stdout).decode() if p.returncode == 0 and p.stdout[:2] == b"\xff\xd8" else ""
-        except Exception as e:
-            log("Vorschau:", repr(e)[:200]); return ""
-        finally:
-            try: self.conn.call_sync(KDE, ses, SES, "Close", None, None, 0, 1000, None)
-            except GLib.Error: pass
+                args = GLib.Variant("(sa{sv}h)", (item["id"], {"include-decoration": GLib.Variant("b", True),
+                                                               "include-shadow": GLib.Variant("b", False)}, 0))
+                # Die Liste übernimmt das Schreibende und schließt es. Erst damit endet das Lesen.
+                info = self.conn.call_with_unix_fd_list_sync("org.kde.KWin", "/org/kde/KWin/ScreenShot2", "org.kde.KWin.ScreenShot2",
+                    "CaptureScreen" if "name" in item else "CaptureWindow", args, None, 0, 3000, Gio.UnixFDList.new_from_array([write]), None)[0].unpack()[0]
+                data, w, h = pipe.read(), info["width"], info["height"]
+                if info["format"] not in (16, 17, 18) or w < 16 or h < 16: return ""          # QImage RGBX, RGBA, RGBA vormultipliziert
+                image = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, True, 8, w, h, info["stride"])
+                image = image.scale_simple(THUMB_W, max(16, round(THUMB_W * h / w)), GdkPixbuf.InterpType.BILINEAR)
+                return base64.b64encode(image.save_to_bufferv("png", [], [])[1]).decode()     # JPEG liefert mit Deckkraft nur Graustufen
+            except (GLib.Error, OSError, KeyError, TypeError) as e:
+                log("Vorschau:", repr(e)[:200])
+                return ""
 
 
 def main():

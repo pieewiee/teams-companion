@@ -2,6 +2,7 @@
 // Never change the desktop default or move monitor streams to a microphone.
 const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
+const { createInterface } = require("node:readline");
 const fs = require("node:fs");
 const run = promisify(execFile);
 const pulse = async (...args) => (await run("pactl", args, { timeout: 2500, maxBuffer: 8 << 20 })).stdout.trim();
@@ -12,11 +13,58 @@ const choices = {
   record: { devices: "sources", streams: "source-outputs", dest: "source", command: "move-source-output", label: "Mikrofon" }
 };
 const isMic = source => !source.name.endsWith(".monitor") && source.properties["device.class"] !== "monitor";
+
+// Follow the headset Teams is actually recording from. A Zone Vibe 100 on
+// Bluetooth reports a hardware gain of exactly zero with mute still false.
+// This is the configured input volume, never a measurement of speech/silence.
+function headsetState(sources, streams) {
+  const active = sources.filter(s => isMic(s) && streams.some(t => ours(t) && !t.corked &&
+    t.source === s.index && t.properties["stream.capture.sink"] !== "true"));
+  if (active.length !== 1) return null;
+  const [source] = active;
+  if (source.properties["device.form_factor"] !== "headset" && !source.name.startsWith("bluez_input.") &&
+      !/headset/i.test(source.active_port || "")) return null;
+  const levels = Object.values(source.volume || {});
+  if (typeof source.mute !== "boolean" || !levels.length || levels.some(v => !Number.isInteger(v.value))) return null;
+  return { id: source.index, muted: source.mute || levels.every(v => v.value === 0) };
+}
+
 function audioPreferences(file, changed) {
   let pref = {}, stopped = false, timer, observer, retry;
   try { pref = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
   const devices = { playback: [], record: [] };
   const pending = {};
+  let receiver = null, lastMic = null, micTimer, revision = 0;
+  function reportMic(next) {
+    // Never carry permission to unmute over to another source, call or session.
+    if (lastMic && next?.id !== lastMic.id) receiver?.(null);
+    if (next && (lastMic?.id !== next.id || lastMic.muted !== next.muted)) receiver?.(next.muted);
+    lastMic = next;
+  }
+  function scheduleMic() {
+    clearTimeout(micTimer);
+    const request = ++revision;
+    if (stopped || !receiver || pref.rotateToMute === false) return;
+    micTimer = setTimeout(async () => {
+      let state = null;
+      try { state = headsetState(...await Promise.all([list("sources"), list("source-outputs")])); } catch {}
+      if (request === revision) reportMic(state);
+    }, 50);
+  }
+  function followMic(send) {
+    reportMic(null);
+    receiver = send;
+    scheduleMic();
+  }
+  function rotateMenu() {
+    return { label: "Rotate to Mute (Mikrofonarm)", type: "checkbox", checked: pref.rotateToMute !== false,
+      click(item) {
+        pref.rotateToMute = item.checked;
+        followMic(receiver);
+        fs.writeFileSync(file, JSON.stringify(pref), { mode: 0o600 });
+        changed();
+      } };
+  }
   async function refresh(key, reset = false, attempts = 2) {
     const preference = pref[key];
     const { devices: type, streams, dest, command } = choices[key];
@@ -53,12 +101,21 @@ function audioPreferences(file, changed) {
   };
   function watch() {
     schedule();
+    scheduleMic();
     observer = spawn("pactl", ["subscribe"], { env: { ...process.env, LC_ALL: "C" }, stdio: ["ignore", "pipe", "ignore"] });
     observer.on("error", () => {});
-    observer.stdout.on("data", data => {
-      if (/(new|remove)' on (sink|source)|change' on server/.test(data.toString())) schedule();
+    createInterface({ input: observer.stdout }).on("line", line => {
+      if (stopped) return;
+      if (/(new|remove)' on (sink|source)|change' on server/.test(line)) schedule();
+      if (receiver && /' on source(-output)? #/.test(line)) scheduleMic();
     });
-    observer.on("close", () => { if (!stopped) retry = setTimeout(watch, 4000); });
+    observer.on("close", () => {
+      if (stopped) return;
+      ++revision;
+      clearTimeout(micTimer);
+      reportMic(null);
+      retry = setTimeout(watch, 4000);
+    });
   }
   watch();
   function menu(key) {
@@ -78,12 +135,13 @@ function audioPreferences(file, changed) {
   }
   function close() {
     stopped = true;
+    followMic(null);
     clearTimeout(timer);
     clearTimeout(retry);
     Object.values(pending).forEach(clearTimeout);
     observer?.kill();
   }
-  return { menu, close };
+  return { menu, rotateMenu, followMic, close };
 }
 
 async function applications() {
@@ -118,4 +176,4 @@ function capture(id, send, ended) {
   return () => { stopped = true; child.kill(); };
 }
 
-module.exports = { audioPreferences, applications, capture };
+module.exports = { audioPreferences, applications, capture, headsetState };
