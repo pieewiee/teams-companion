@@ -12,6 +12,7 @@ One-click screen sharing, desktop notifications and separate call windows on Way
   <img src="https://img.shields.io/badge/Plasma-6-1D99F3?style=flat-square&logo=kdeplasma&logoColor=white" alt="Plasma 6">
   <img src="https://img.shields.io/badge/Wayland-native-FFBC00?style=flat-square&logo=wayland&logoColor=white" alt="Wayland native">
   <img src="https://img.shields.io/badge/Electron-45.6.1-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 45.6.1">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6A55E0?style=flat-square" alt="License MIT"></a>
 </p>
 
 <p align="center">
@@ -126,6 +127,10 @@ Closing the main window leaves Teams running in the background.
 | [Office](docs/office.md) | Opening files in Word, Excel and PowerPoint |
 | [Chat interface](docs/chat-interface.md) | Drafts through MCP or the command line |
 | [Development](docs/development.md) | Local tests and project layout |
+
+## License
+
+[MIT](LICENSE)
 
 ---
 
