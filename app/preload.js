@@ -34,6 +34,15 @@ if (/^https:\/\/([a-z0-9-]+\.)*(teams\.microsoft\.com|teams\.cloud\.microsoft)$/
     const cur = JSON.parse(localStorage.getItem("tmp.settings") || "{}");
     for (const [cat, v] of Object.entries(want)) cur[cat] = Object.assign({}, cur[cat], v);
     localStorage.setItem("tmp.settings", JSON.stringify(cur));
+    // Ab Werk zählt Teams im Web nur Aktivität im eigenen Fenster und meldet "Abwesend", während du woanders arbeitest.
+    // Einmal einschalten. Wer es danach in Teams abschaltet, behält seine Wahl.
+    const PREFS = "tmp.react-web-client.local-user-preferences";
+    if (!localStorage.getItem("tc.machine-activity")) {
+      const prefs = JSON.parse(localStorage.getItem(PREFS) || "{}");
+      prefs.web = Object.assign({}, prefs.web, { trackMachineActivity: true });
+      localStorage.setItem(PREFS, JSON.stringify(prefs));
+      localStorage.setItem("tc.machine-activity", "1");
+    }
   } catch {}
   // Edge on Linux often supplies just text/plain. Teams can shorten that
   // text during the paste itself. Insert known titles as a single model edit

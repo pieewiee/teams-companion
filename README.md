@@ -122,7 +122,7 @@ Closing the main window leaves Teams running in the background.
 | Guide | What you'll find |
 | --- | --- |
 | [Screen sharing](docs/screen-sharing.md) | Source selection, toolbar, computer sound, Remote Desktop |
-| [Calls and audio](docs/calls-and-audio.md) | Notifications, call windows, devices, Rotate to Mute |
+| [Calls and audio](docs/calls-and-audio.md) | Notifications, call windows, presence, devices, Rotate to Mute |
 | [Chat and links](docs/chat-and-links.md) | Pop-out chats, link titles and privacy |
 | [Office](docs/office.md) | Opening files in Word, Excel and PowerPoint |
 | [Chat interface](docs/chat-interface.md) | Drafts through MCP or the command line |

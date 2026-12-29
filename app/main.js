@@ -10,6 +10,7 @@ const { titleText, localTitle, linkFormats, publicTitle } = require("./link-titl
 const { officeFile, officeRequest, isOfficeLink } = require("./office");
 const { chatControl } = require("./chat-control");
 const { chatService } = require("./chat-service");
+const { watchIdle } = require("./idle");
 const { teamsWebLink, teamsCallLink } = require("../extension/call-links");
 const browserTitle = url => localTitle(url, app.getPath("home"), app.getPath("appData"));
 
@@ -994,6 +995,19 @@ ipcMain.handle("tc", async (e, msg) => {
   }
 });
 
+// ---------------------------------------------------------------- Präsenz
+// Teams liest den Leerlauf über IdleDetector. Chromiums eigener Wert bleibt bei laufenden Videos stehen, siehe idle.js.
+const IDLE_MS = 5 * 60000;               // wie Teams' eigene Schwelle machineIdleThresholdMs
+let idle = null;                         // null: keine Meldung von KWin, dann gilt Chromiums Wert
+function syncIdle() {
+  for (const { webContents: wc } of BrowserWindow.getAllWindows()) {
+    if (!isMs(wc.getURL())) continue;
+    try { if (!wc.debugger.isAttached()) { if (idle === null) continue; wc.debugger.attach("1.3"); } } catch { continue; }
+    (idle === null ? wc.debugger.sendCommand("Emulation.clearIdleOverride")
+      : wc.debugger.sendCommand("Emulation.setIdleOverride", { isUserActive: !idle, isScreenUnlocked: true })).catch(() => {});
+  }
+}
+
 // ---------------------------------------------------------------- Start
 let PRELOAD = "";
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -1081,6 +1095,8 @@ else app.whenReady().then(() => {
   const initial = linkFrom(process.argv), initialCall = teamsCallLink(initial);
   mainWin = createWindow(Object.assign({ show: !process.argv.includes("--hidden"), minWidth: 720, minHeight: 500 }, size),
                          initialCall ? HOME : initial || HOME);
+  watchIdle(IDLE_MS, value => { idle = value; syncIdle(); });
+  setInterval(syncIdle, 20000);          // Teams fragt erst einige Zeit nach dem Laden danach, vorher bleibt die Vorgabe wirkungslos
   wantMax = !!st.maximized;
   if (mainWin.isVisible()) show(mainWin);
   if (initialCall) popout({ url: initialCall });

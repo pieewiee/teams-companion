@@ -27,7 +27,7 @@ trap cleanup EXIT
 pipewire >"$HOME/pw.log" 2>&1 &
 sleep .4
 wireplumber -p policy >"$HOME/wp.log" 2>&1 &
-QT_FORCE_STDERR_LOGGING=1 kwin_wayland --virtual --width 1366 --height 768 --no-lockscreen --no-global-shortcuts --no-kactivities --socket teams-paste-test >"$HOME/kw.log" 2>&1 &
+QT_FORCE_STDERR_LOGGING=1 KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 kwin_wayland --virtual --width 1366 --height 768 --no-lockscreen --no-global-shortcuts --no-kactivities --socket teams-paste-test >"$HOME/kw.log" 2>&1 &
 export WAYLAND_DISPLAY=teams-paste-test
 for i in {1..60}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .1; done
 test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
@@ -52,6 +52,7 @@ timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/notification-avata
 timeout 25s "$E" --ozone-platform=wayland --disable-gpu "$PWD/notification-focus.js"
 timeout 50s "$E" --ozone-platform=wayland --disable-gpu "$PWD/call-windows.js" --visible
 timeout 20s "$E" --ozone-platform=wayland --disable-gpu "$PWD/paste.js"
+timeout 25s "$E" --ozone-platform=wayland --disable-gpu "$PWD/idle.js"
 
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
 pipewire-pulse >"$HOME/pulse.log" 2>&1 &
